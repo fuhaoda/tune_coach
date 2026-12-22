@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import NumberField from './components/NumberField'
 import PitchChart from './components/PitchChart'
 import TouchPad from './components/TouchPad'
-import { clampBpm, degreeToFrequency, type Tuning } from './lib/audioMath'
+import { degreeToFrequency, metronomeBeat, type Tuning } from './lib/audioMath'
 import { isVoiceActivity, shouldAutoPause } from './lib/idle'
 import { resolveOctave } from './lib/keypad'
 import { encodeWav } from './lib/wav'
@@ -160,7 +160,7 @@ export default function App(): JSX.Element {
   const sampleRateRef = useRef(44_100)
   const pointsRef = useRef<PitchPoint[]>([])
 
-  const metronomeTimerRef = useRef<number | null>(null)
+  const metronomeSource = useRef<AudioBufferSourceNode | null>(null)
   const chartRafRef = useRef<number | null>(null)
   const lastChartFrameAtMsRef = useRef(0)
   const chartNowSecRef = useRef(0)
@@ -177,7 +177,6 @@ export default function App(): JSX.Element {
   const pendingTraceEnd = useRef(0)
   const recordingPointer = useRef<number | null>(null)
   const heldNotes = useRef(new Set<string>())
-  const scheduledClick = useRef<OscillatorNode | null>(null)
   const lastActivityAtMsRef = useRef(performance.now())
 
   const activeNotesRef = useRef<Map<string, { osc: OscillatorNode; gain: GainNode }>>(new Map())
@@ -337,37 +336,25 @@ export default function App(): JSX.Element {
   }, [handleServerEvent])
 
   const stopMetronome = useCallback(() => {
-    if (metronomeTimerRef.current !== null) window.clearTimeout(metronomeTimerRef.current)
-    metronomeTimerRef.current = null
-    scheduledClick.current?.stop()
-    scheduledClick.current = null
+    metronomeSource.current?.stop()
+    metronomeSource.current = null
   }, [])
 
   const startMetronome = useCallback(() => {
     stopMetronome()
     const ctx = audioContextRef.current
     if (!ctx) return
-    const interval = 60 / clampBpm(bpm)
-    let next = ctx.currentTime + 0.02
-    const schedule = () => {
-      // Schedule on the audio clock and skip missed beats after a suspended tab.
-      if (next < ctx.currentTime) next += Math.ceil((ctx.currentTime - next) / interval) * interval
-      while (next < ctx.currentTime + 0.25) {
-        const osc = ctx.createOscillator()
-        const gain = ctx.createGain()
-        osc.type = 'square'
-        osc.frequency.value = 1600
-        gain.gain.setValueAtTime(0.2, next)
-        gain.gain.exponentialRampToValueAtTime(0.0001, next + 0.03)
-        osc.connect(gain).connect(ctx.destination)
-        osc.start(next)
-        osc.stop(next + 0.035)
-        scheduledClick.current = osc
-        next += interval
-      }
-      metronomeTimerRef.current = window.setTimeout(schedule, 60)
-    }
-    schedule()
+    // The audio thread repeats one beat even when background timers are throttled.
+    const { samples, playbackRate } = metronomeBeat(ctx.sampleRate, bpm)
+    const buffer = ctx.createBuffer(1, samples.length, ctx.sampleRate)
+    buffer.getChannelData(0).set(samples)
+    const source = ctx.createBufferSource()
+    source.buffer = buffer
+    source.loop = true
+    source.playbackRate.value = playbackRate
+    source.connect(ctx.destination)
+    source.start()
+    metronomeSource.current = source
   }, [bpm, stopMetronome])
 
   const stopAllNotes = useCallback(() => {

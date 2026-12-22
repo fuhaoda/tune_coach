@@ -32,3 +32,14 @@ export function shiftDegree(degree: number, steps: number): { degree: number; oc
 export function clampBpm(value: number): number {
   return Math.max(50, Math.min(160, value))
 }
+
+export function metronomeBeat(sampleRate: number, bpm: number) {
+  const exactLength = (60 * sampleRate) / clampBpm(bpm)
+  const samples = new Float32Array(Math.round(exactLength))
+  for (let i = 0; i < Math.round(0.03 * sampleRate); i++) {
+    const t = i / sampleRate
+    samples[i] = 0.2 * Math.sin(2 * Math.PI * 1600 * t) * Math.exp(-250 * t)
+  }
+  // Compensate for fractional beat lengths without rounding every beat.
+  return { samples, playbackRate: samples.length / exactLength }
+}
