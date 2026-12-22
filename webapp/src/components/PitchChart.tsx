@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { memo, useEffect, useRef } from 'react'
 
 type Point = {
   t: number
@@ -36,7 +36,7 @@ export function computeTimeWindow(nowSec: number, windowSeconds: number): { minT
   }
 }
 
-export default function PitchChart({
+function PitchChart({
   points,
   showCentCurve,
   nowSec,
@@ -60,8 +60,8 @@ export default function PitchChart({
     const dpr = window.devicePixelRatio || 1
     const width = Math.max(320, Math.floor(rect.width))
     const height = Math.max(220, Math.floor(rect.height))
-    canvas.width = Math.floor(width * dpr)
-    canvas.height = Math.floor(height * dpr)
+    if (canvas.width !== Math.floor(width * dpr)) canvas.width = Math.floor(width * dpr)
+    if (canvas.height !== Math.floor(height * dpr)) canvas.height = Math.floor(height * dpr)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
     ctx.clearRect(0, 0, width, height)
@@ -278,3 +278,5 @@ function drawDot(ctx: CanvasRenderingContext2D, x: number, y: number): void {
   ctx.fill()
   ctx.restore()
 }
+
+export default memo(PitchChart)

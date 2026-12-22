@@ -8,22 +8,22 @@ from tune_coach.jianpu import TuningSystem
 
 
 class _Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, allow_inf_nan=False)
 
 
 class InitMessage(_Model):
     type: Literal["init"]
     sample_rate: int = Field(alias="sampleRate", ge=8_000, le=192_000)
-    tuning: str = Field(default=TuningSystem.JUST_INTONATION.value)
+    tuning: TuningSystem = Field(default=TuningSystem.JUST_INTONATION.value)
     key_semitone: int = Field(alias="keySemitone", default=0, ge=0, le=11)
-    do_hz: float = Field(alias="doHz", default=130.8, gt=0.0, le=2_000.0)
+    do_hz: float = Field(alias="doHz", default=130.8, ge=50.0, le=800.0)
 
 
 class SetConfigMessage(_Model):
     type: Literal["set_config"]
-    tuning: str | None = None
+    tuning: TuningSystem | None = None
     key_semitone: int | None = Field(alias="keySemitone", default=None, ge=0, le=11)
-    do_hz: float | None = Field(alias="doHz", default=None, gt=0.0, le=2_000.0)
+    do_hz: float | None = Field(alias="doHz", default=None, ge=50.0, le=800.0)
 
 
 class CalibrateStartMessage(_Model):

@@ -28,6 +28,7 @@ export default function TouchPad({
           type="button"
           className={`modifier ${shiftPressed ? 'active' : ''}`}
           onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId)
             e.preventDefault()
             onShiftDown()
           }}
@@ -48,6 +49,7 @@ export default function TouchPad({
           type="button"
           className={`modifier ${controlPressed ? 'active' : ''}`}
           onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId)
             e.preventDefault()
             onControlDown()
           }}
@@ -77,6 +79,7 @@ export default function TouchPad({
               type="button"
               className="digit"
               onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId)
                 e.preventDefault()
                 onDigitDown(value, e.pointerId)
               }}

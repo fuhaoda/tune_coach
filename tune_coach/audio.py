@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import math
 import threading
 import time
@@ -25,9 +26,11 @@ class AudioInput:
     def __init__(self, config: AudioInputConfig | None = None) -> None:
         self._cfg = config or AudioInputConfig()
         self._lock = threading.Lock()
-        self._latest: np.ndarray | None = None
+        self._pending: deque[tuple[int, np.ndarray]] = deque(maxlen=12)
+        self._sequence = 0
+        self._last_callback = 0.0
+        self.before_reset: Callable[[], None] | None = None
         self._stream: sd.InputStream | None = None
-        self._tap: Callable[[np.ndarray], None] | None = None
         self._device: int | None = None
         self._sample_rate = int(self._cfg.sample_rate)
         self.refresh_default_input()
@@ -42,7 +45,21 @@ class AudioInput:
 
     @property
     def is_running(self) -> bool:
-        return self._stream is not None
+        stream = self._stream
+        try:
+            return stream is not None and bool(getattr(stream, "active", True))
+        except sd.PortAudioError:
+            return False
+
+    def healthy(self, timeout: float = 1.0) -> bool:
+        # Digital silence still delivers callbacks. A suspended stream does not.
+        return self.is_running and time.monotonic() - self._last_callback < timeout
+
+    def drain(self) -> list[tuple[int, np.ndarray]]:
+        with self._lock:
+            blocks = list(self._pending)
+            self._pending.clear()
+            return blocks
 
     def refresh_default_input(self, *, force: bool = False) -> None:
         if self._stream is not None and not force:
@@ -57,23 +74,24 @@ class AudioInput:
         self._sample_rate = self._pick_sample_rate(device)
 
     def start(self) -> None:
-        if self._stream is not None:
+        if self.is_running:
             return
+        self.stop()
 
         def callback(indata, frames, time_info, status) -> None:  # noqa: ARG001
-            if status:
-                # Drop frames on over/underflow; keep UI responsive.
-                return
             mono = np.asarray(indata[:, 0], dtype=np.float32).copy()
             with self._lock:
-                self._latest = mono
-                tap = self._tap
-            if tap is not None:
-                tap(mono)
+                self._last_callback = time.monotonic()
+                if status:
+                    self._pending.clear()
+                    self._sequence += 1
+                self._sequence += 1
+                self._pending.append((self._sequence, mono))
 
-        last_exc: Exception | None = None
         with self._lock:
-            self._latest = None
+            self._pending.clear()
+            self._sequence = 0
+            self._last_callback = time.monotonic()
 
         last_exc = self._open_input_stream(callback)
         if last_exc is None:
@@ -94,37 +112,26 @@ class AudioInput:
         if last_exc is not None:
             raise last_exc
 
-    def reset_backend(self) -> None:
-        self.stop()
-        self._reset_portaudio()
-        self.refresh_default_input(force=True)
-
     def stop(self) -> None:
-        if self._stream is None:
-            return
-        try:
-            self._stream.stop()
-            self._stream.close()
-        finally:
-            self._stream = None
-            with self._lock:
-                self._latest = None
-
-    def read_latest(self) -> np.ndarray | None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            except sd.PortAudioError:
+                pass
+            try:
+                stream.close()
+            except sd.PortAudioError:
+                pass
         with self._lock:
-            if self._latest is None:
-                return None
-            return self._latest.copy()
-
-    def set_tap(self, tap: Callable[[np.ndarray], None] | None) -> None:
-        with self._lock:
-            self._tap = tap
+            self._pending.clear()
+            self._last_callback = 0.0
 
     def _open_input_stream(self, callback: Callable[..., None]) -> Exception | None:
         last_exc: Exception | None = None
-        self.refresh_default_input(force=True)
         for device, sample_rate in self._iter_open_settings():
             try:
+                self._last_callback = time.monotonic()
                 self._stream = sd.InputStream(
                     device=device,
                     samplerate=sample_rate,
@@ -139,7 +146,7 @@ class AudioInput:
                 return None
             except Exception as exc:
                 last_exc = exc
-                self._stream = None
+                self.stop()
         return last_exc
 
     def _should_reset_portaudio(self, exc: Exception) -> bool:
@@ -159,11 +166,10 @@ class AudioInput:
         return "internal portaudio error" in str(exc).lower()
 
     def _reset_portaudio(self) -> None:
-        try:
-            sd.stop()
-        except Exception:
-            pass
-
+        # Only after a recoverable error. Close every owned output before
+        # terminating PortAudio, including a synth opened before Start.
+        if self.before_reset is not None:
+            self.before_reset()
         terminate = getattr(sd, "_terminate", None)
         initialize = getattr(sd, "_initialize", None)
         initialized = getattr(sd, "_initialized", 0)
@@ -246,29 +252,9 @@ class AudioInput:
         return [(self._device, self._sample_rate)]
 
     def _candidate_input_devices(self) -> list[dict[str, object] | None]:
-        candidates: list[dict[str, object] | None] = []
-        if self._device is not None:
-            candidates.append(
-                {
-                    "index": self._device,
-                    "default_samplerate": float(self._sample_rate),
-                }
-            )
-        default_device = self._resolve_default_input_device()
-        if default_device is not None:
-            candidates.append(default_device)
-        if not candidates:
-            return [None]
-
-        deduped: list[dict[str, object] | None] = []
-        seen_devices: set[int | None] = set()
-        for device in candidates:
-            device_index = self._coerce_device_index(device)
-            if device_index in seen_devices:
-                continue
-            seen_devices.add(device_index)
-            deduped.append(device)
-        return deduped
+        # Never jump to an unrelated microphone when a preferred input fails.
+        device = self._resolve_default_input_device()
+        return [device]
 
     def _resolve_default_input_device(self) -> dict[str, object] | None:
         try:
@@ -277,28 +263,7 @@ class AudioInput:
             device = None
         if isinstance(device, dict):
             return device
-        devices = self._list_input_devices()
-        if devices:
-            return devices[0]
         return None
-
-    def _list_input_devices(self) -> list[dict[str, object]]:
-        try:
-            devices = sd.query_devices()
-        except Exception:
-            return []
-        inputs: list[dict[str, object]] = []
-        for device in devices:
-            if not isinstance(device, dict):
-                continue
-            max_input_channels = device.get("max_input_channels")
-            try:
-                channel_count = int(max_input_channels)
-            except (TypeError, ValueError):
-                channel_count = 0
-            if channel_count > 0:
-                inputs.append(device)
-        return inputs
 
     def _coerce_device_index(self, device: dict[str, object] | None) -> int | None:
         if device is None:

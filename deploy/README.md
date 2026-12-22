@@ -22,14 +22,13 @@ docker compose ps
 ```bash
 git pull
 docker compose up -d --build --remove-orphans
-docker image prune -f
 ```
 
 ## Enable Auto Start
 
 ```bash
 sudo mkdir -p /opt/tune_coach
-sudo rsync -a --delete ./ /opt/tune_coach/
+git archive HEAD | sudo tar -x -C /opt/tune_coach
 sudo cp deploy/tune-coach.service /etc/systemd/system/tune-coach.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now docker

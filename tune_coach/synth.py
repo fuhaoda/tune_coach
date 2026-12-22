@@ -7,6 +7,9 @@ from enum import Enum
 
 import numpy as np
 import sounddevice as sd
+import soxr
+
+from tune_coach.metronome import Metronome
 
 
 class Instrument(str, Enum):
@@ -123,6 +126,10 @@ class NoteSynth:
         self._notes: dict[str, _NoteState] = {}
         self._lock = threading.Lock()
         self._stream: sd.OutputStream | None = None
+        self.metronome = Metronome(sample_rate)
+        self._clip: np.ndarray | None = None
+        self._offset = 0
+        self._paused = False
         self._base_gain = 0.12
         self._soft_clip_drive = 1.6
         self._body_piano = BodyResonator(
@@ -184,7 +191,12 @@ class NoteSynth:
 
     def start(self) -> None:
         if self._stream is not None:
-            return
+            try:
+                if self._stream.active:
+                    return
+            except sd.PortAudioError:
+                pass
+            self.stop()
         self._stream = sd.OutputStream(
             samplerate=self._sample_rate,
             channels=1,
@@ -192,16 +204,61 @@ class NoteSynth:
             dtype="float32",
             callback=self._callback,
         )
-        self._stream.start()
+        try:
+            self._stream.start()
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        if self._stream is None:
-            return
-        try:
-            self._stream.stop()
-            self._stream.close()
-        finally:
-            self._stream = None
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            except sd.PortAudioError:
+                pass
+            try:
+                stream.close()
+            except sd.PortAudioError:
+                pass
+        with self._lock:
+            self._clip = None
+            self._notes.clear()
+
+    def play(self, audio: np.ndarray, sample_rate: int) -> None:
+        self.start()
+        if sample_rate != self._sample_rate:
+            audio = soxr.resample(audio, sample_rate, self._sample_rate)
+        with self._lock:
+            self._offset = 0
+            self._paused = False
+            self._clip = audio
+
+    @property
+    def has_clip(self) -> bool:
+        with self._lock:
+            return self._clip is not None
+
+    def pause_clip(self, paused: bool) -> None:
+        with self._lock:
+            self._paused = paused
+
+    def stop_clip(self) -> None:
+        with self._lock:
+            self._clip = None
+
+    def _callback(self, outdata, frames, time_info, status) -> None:
+        self._render_notes(outdata, frames)
+        out = outdata[:, 0]
+        with self._lock:
+            if self._clip is not None and not self._paused:
+                chunk = self._clip[self._offset : self._offset + frames]
+                out[: chunk.size] += chunk
+                self._offset += chunk.size
+                if self._offset >= self._clip.size:
+                    self._clip = None
+        self.metronome.mix(out)
+        np.clip(out, -1, 1, out=out)
 
     def set_instrument(self, instrument: Instrument | str) -> None:
         try:
@@ -252,7 +309,7 @@ class NoteSynth:
                 return
             state.releasing = True
 
-    def _callback(self, outdata, frames, time_info, status) -> None:  # noqa: ARG002
+    def _render_notes(self, outdata, frames) -> None:
         out = np.zeros(frames, dtype=np.float32)
         t = np.arange(frames, dtype=np.float32)
 
@@ -332,25 +389,16 @@ class NoteSynth:
                 with self._lock:
                     self._notes.pop(key, None)
 
-        if polyphonic:
-            if self._instrument == Instrument.GUITAR:
+        # Skip the sample-by-sample effects when their mix is zero.
+        if self._instrument == Instrument.GUITAR:
+            if polyphonic or self._guitar_body_state > 1e-4:
                 wet = self._body_guitar.process(out)
-                out = (1.0 - self._guitar_body_state) * out + self._guitar_body_state * wet
-            else:
-                wet_body = self._body_piano.process(out)
-                out = (1.0 - self._piano_body_state) * out + self._piano_body_state * wet_body
-                wet_ch = self._chorus_piano.process(out)
-                out = (1.0 - self._piano_chorus_state) * out + self._piano_chorus_state * wet_ch
+                out += self._guitar_body_state * (wet - out)
         else:
-            # When mono, still advance effect states but mix toward 0 to avoid clicks.
-            if self._instrument == Instrument.GUITAR:
-                wet = self._body_guitar.process(out)
-                out = (1.0 - self._guitar_body_state) * out + self._guitar_body_state * wet
-            else:
-                wet_body = self._body_piano.process(out)
-                out = (1.0 - self._piano_body_state) * out + self._piano_body_state * wet_body
-                wet_ch = self._chorus_piano.process(out)
-                out = (1.0 - self._piano_chorus_state) * out + self._piano_chorus_state * wet_ch
+            if polyphonic or self._piano_body_state > 1e-4:
+                out += self._piano_body_state * (self._body_piano.process(out) - out)
+            if self._piano_chorus_mix > 0:
+                out += self._piano_chorus_state * (self._chorus_piano.process(out) - out)
 
         # Smoothly ramp effect mixes to avoid pops when polyphony changes.
         block_seconds = float(frames) / float(self._sample_rate)

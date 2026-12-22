@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import math
+from functools import lru_cache
 from dataclasses import dataclass
 
 import numpy as np
@@ -11,12 +11,12 @@ class PitchTrackerConfig:
     sample_rate: int = 44100
     window_size: int = 4096
     hop_size: int = 1024
-    min_hz: float = 80.0
+    min_hz: float = 58.0
     max_hz: float = 1000.0
     silence_rms: float = 0.015  # ~-36 dBFS for float32 [-1,1]
     confidence_min: float = 0.35
-    median_window: int = 7
-    ema_alpha: float = 0.25
+    median_window: int = 3
+    ema_alpha: float = 0.65
 
 
 class PitchTracker:
@@ -37,7 +37,21 @@ class PitchTracker:
         self._ema: float | None = None
         self._buffer = np.zeros(self._cfg.window_size, dtype=np.float32)
         self._buf_fill = 0
-        self._hann = np.hanning(self._cfg.window_size).astype(np.float32)
+
+    @classmethod
+    def for_rate(cls, sample_rate: int) -> PitchTracker:
+        # Four ~21 ms hops, including at high-rate browser audio settings.
+        hop = max(128, round(1024 * sample_rate / 48000)) if sample_rate not in (44100, 48000) else 1024
+        return cls(PitchTrackerConfig(sample_rate=sample_rate, hop_size=hop, window_size=4 * hop))
+
+    @property
+    def hop_size(self) -> int:
+        return self._cfg.hop_size
+
+    def reset(self) -> None:
+        self._recent.clear()
+        self._buf_fill = 0
+        self._ema = None
 
     @property
     def silence_rms(self) -> float:
@@ -50,9 +64,7 @@ class PitchTracker:
         mono = mono_block.astype(np.float32, copy=False)
         rms = float(np.sqrt(np.mean(np.square(mono))))
         if rms < self._cfg.silence_rms:
-            self._recent.clear()
-            self._buf_fill = 0
-            self._ema = None
+            self.reset()
             return None
 
         # Push samples into a fixed-size window for FFT autocorrelation.
@@ -61,7 +73,9 @@ class PitchTracker:
             return None
 
         # Estimate pitch + confidence from autocorrelation peak.
-        pitch_hz, conf = _autocorr_pitch(self._buffer, self._cfg.sample_rate, self._cfg.min_hz, self._cfg.max_hz)
+        pitch_hz, conf = _autocorr_pitch(
+            self._buffer, self._cfg.sample_rate, self._cfg.min_hz, self._cfg.max_hz
+        )
         if pitch_hz is None or conf < self._cfg.confidence_min:
             self._recent.clear()
             self._ema = None
@@ -72,7 +86,7 @@ class PitchTracker:
             self._recent.pop(0)
         # Median reduces spiky errors; EMA adds extra smoothing.
         median = float(np.median(np.array(self._recent, dtype=np.float32)))
-        if self._ema is None:
+        if self._ema is None or abs(median - self._ema) > self._ema * 0.04:
             self._ema = median
         else:
             alpha = float(self._cfg.ema_alpha)
@@ -87,82 +101,49 @@ class PitchTracker:
             self._buf_fill = self._cfg.window_size
             return
 
-        if self._buf_fill < self._cfg.window_size:
-            take = min(self._cfg.window_size - self._buf_fill, n)
-            self._buffer[self._buf_fill : self._buf_fill + take] = x[-take:]
-            self._buf_fill += take
-            return
+        # Accept an arbitrary hardware period without discarding samples at
+        # the window boundary. Window fill and hop size need not divide evenly.
+        self._buffer[:-n] = self._buffer[n:]
+        self._buffer[-n:] = x
+        self._buf_fill = min(self._buf_fill + n, self._cfg.window_size)
 
-        hop = min(self._cfg.hop_size, n)
-        self._buffer[:-hop] = self._buffer[hop:]
-        self._buffer[-hop:] = x[-hop:]
+
+@lru_cache(maxsize=12)
+def _window_terms(n: int) -> tuple[np.ndarray, np.ndarray]:
+    window = np.hanning(n).astype(np.float32)
+    spec = np.fft.rfft(window, n=2 * n)
+    corr = np.fft.irfft(spec * spec.conj(), n=2 * n)[:n]
+    return window, corr[0] / np.maximum(corr, 1e-6)
 
 
 def _autocorr_pitch(
     frame: np.ndarray, sample_rate: int, min_hz: float, max_hz: float
 ) -> tuple[float | None, float]:
-    x = frame.astype(np.float32, copy=False)
-    x = x - float(np.mean(x))
-    x = x * np.hanning(x.size).astype(np.float32)
-
-    # FFT autocorrelation: r = irfft(|fft(x)|^2)
-    n = int(x.size)
-    spec = np.fft.rfft(x, n=n)
-    power = spec * np.conj(spec)
-    r = np.fft.irfft(power, n=n).astype(np.float32)
-
-    # Normalize autocorr
-    r0 = float(r[0])
-    if r0 <= 1e-6:
+    n = frame.size
+    window, correction = _window_terms(n)
+    x = (frame - np.mean(frame)) * window
+    # Linear autocorrelation with Hann bias removed, especially important for C3.
+    spec = np.fft.rfft(x, n=2 * n)
+    r = np.fft.irfft(spec * spec.conj(), n=2 * n)[:n]
+    if r[0] <= 1e-6:
         return None, 0.0
-    r /= r0
-
-    min_lag = int(sample_rate / float(max_hz))
-    max_lag = int(sample_rate / float(min_hz))
-    min_lag = max(2, min(min_lag, n - 2))
-    max_lag = max(min_lag + 1, min(max_lag, n - 2))
-
-    seg = r[min_lag:max_lag]
-    if seg.size < 3:
+    lo = max(2, int(sample_rate / max_hz))
+    hi = min(n // 2, int(np.ceil(sample_rate / min_hz)))
+    if hi <= lo:
         return None, 0.0
-
-    # Pick the maximum peak in the allowed lag range.
-    i = int(np.argmax(seg)) + min_lag
-    peak = float(r[i])
-
-    # Parabolic interpolation around the peak for sub-sample accuracy.
-    i0, i1, i2 = i - 1, i, i + 1
-    y0, y1, y2 = float(r[i0]), float(r[i1]), float(r[i2])
-    denom = (y0 - 2.0 * y1 + y2)
-    if abs(denom) > 1e-8:
-        delta = 0.5 * (y0 - y2) / denom
-        lag = float(i1) + float(delta)
-    else:
-        lag = float(i1)
-
-    if lag <= 0.0:
+    r = r[: hi + 2] * correction[: hi + 2] / r[0]
+    peaks = np.flatnonzero((r[lo : hi + 1] > r[lo - 1 : hi]) & (r[lo : hi + 1] >= r[lo + 1 : hi + 2])) + lo
+    if not peaks.size:
         return None, 0.0
-
-    hz = float(sample_rate) / lag
-    if not (min_hz <= hz <= max_hz):
-        return None, float(max(0.0, min(1.0, peak)))
-
-    # A simple confidence: peak height, clipped to [0,1].
-    conf = float(max(0.0, min(1.0, peak)))
-    # Penalize extreme octave errors by preferring stronger early peaks.
-    conf = conf * _octave_sanity_bonus(r, min_lag, i)
-    return hz, conf
-
-
-def _octave_sanity_bonus(r: np.ndarray, min_lag: int, peak_lag: int) -> float:
-    # If half-lag also has a strong peak, we may have picked an octave error.
-    half = peak_lag // 2
-    if half <= min_lag:
-        return 1.0
-    half_peak = float(r[half])
-    peak = float(r[peak_lag])
-    if peak <= 1e-6:
-        return 0.0
-    ratio = half_peak / peak
-    # If half is close to peak, reduce confidence.
-    return float(1.0 - min(0.5, max(0.0, ratio - 0.55)))
+    # Multiple periods have similar peaks. Prefer the shortest convincing period.
+    best = np.max(r[peaks])
+    if best <= 0:
+        return None, 0.0
+    i = int(peaks[r[peaks] >= 0.94 * best][0])
+    a, b, c = map(float, r[i - 1 : i + 2])
+    curvature = a - 2.0 * b + c
+    delta = 0.5 * (a - c) / curvature if abs(curvature) > 1e-10 else 0.0
+    hz = sample_rate / (i + delta)
+    if not min_hz <= hz <= max_hz:
+        return None, 0.0
+    return float(hz), min(1.0, b)

@@ -1,16 +1,33 @@
 from __future__ import annotations
 
+import logging
+import os
+
 import numpy as np
+import soxr
 
-try:
-    import pyworld
-except Exception:  # pragma: no cover - optional dependency
-    pyworld = None
-
+log = logging.getLogger(__name__)
+pyworld = None
+if os.getenv("TUNE_COACH_SHIFT_BACKEND", "librosa").lower() == "world":
+    try:
+        import pyworld
+    except (ImportError, OSError):
+        log.warning("WORLD unavailable, using librosa", exc_info=True)
 try:
     import librosa
-except Exception:  # pragma: no cover - optional dependency
+except (ImportError, OSError):
+    log.warning("librosa unavailable, using the internal vocoder", exc_info=True)
     librosa = None
+
+
+def warm_up() -> None:
+    """Trigger lazy imports and compilation outside the first playback."""
+    sr = 48000
+    t = np.arange(sr // 2) / sr
+    try:
+        pitch_shift_formant((0.15 * np.sin(2 * np.pi * 130.8 * t)).astype(np.float32), sr, 1.125)
+    except Exception:
+        log.warning("Could not warm up voice processing", exc_info=True)
 
 
 def pitch_shift_formant(
@@ -22,16 +39,14 @@ def pitch_shift_formant(
     hop: int = 512,
     lifter: int = 28,
 ) -> np.ndarray:
-    if ratio <= 0:
-        raise ValueError("ratio must be positive")
+    if not np.isfinite(ratio) or not 0.5 <= ratio <= 2.0:
+        raise ValueError("Shift must be within one octave")
     y = np.asarray(y, dtype=np.float32)
     if y.size == 0 or ratio == 1.0:
         return y.copy()
 
-    y_trim, pad_left, pad_right = _trim_silence(y, sample_rate)
-
-    # Best quality: WORLD vocoder (if available).
-    if pyworld is not None:
+    if pyworld is not None and sample_rate >= 16000:
+        y_trim, pad_left, pad_right = _trim_silence(y, sample_rate)
         shifted = _pitch_shift_world(y_trim, sample_rate, ratio)
         if (shifted is None or not shifted.size) and y_trim.size != y.size:
             shifted = _pitch_shift_world(y, sample_rate, ratio)
@@ -59,8 +74,9 @@ def pitch_shift_formant(
                 scale=True,
             ).astype(np.float32, copy=False)
             if shifted_base.size != y.size:
-                shifted_base = _resample_linear(shifted_base, len(y))
+                shifted_base = _fit_length(shifted_base, len(y))
         except Exception:
+            log.warning("librosa shift failed, using the internal vocoder", exc_info=True)
             shifted_base = _pitch_shift_vocoder(y, ratio, n_fft=n_fft, hop=hop)
     else:
         shifted_base = _pitch_shift_vocoder(y, ratio, n_fft=n_fft, hop=hop)
@@ -94,9 +110,10 @@ def _pitch_shift_world(y: np.ndarray, sample_rate: int, ratio: float) -> np.ndar
     sr = original_sr
     if sr > 24000:
         target_sr = 22050
-        y = _resample_linear(y.astype(np.float32), int(len(y) * target_sr / sr)).astype(np.float64)
+        y = soxr.resample(y, sr, target_sr)
         sr = target_sr
     # Ensure minimum length for stable F0 extraction.
+    unpadded_len = len(y)
     min_len = int(0.4 * sr)
     if y.size < min_len:
         y = np.pad(y, (0, min_len - y.size), mode="constant")
@@ -117,11 +134,18 @@ def _pitch_shift_world(y: np.ndarray, sample_rate: int, ratio: float) -> np.ndar
     f0_shift = np.zeros_like(f0_work)
     f0_shift[voiced] = f0_work[voiced] * float(ratio)
     y_shift = pyworld.synthesize(f0_shift, sp, ap, sr)
+    # WORLD returns whole synthesis frames. Neither their remainder nor
+    # analysis padding is part of the recording's duration.
+    y_shift = _fit_length(y_shift, unpadded_len)
     if sr != original_sr:
-        y_shift = _resample_linear(y_shift.astype(np.float32), original_len)
-    if y_shift.size != original_len:
-        y_shift = _resample_linear(y_shift.astype(np.float32), original_len)
-    return y_shift.astype(np.float32, copy=False)
+        y_shift = soxr.resample(y_shift, sr, original_sr)
+    return _fit_length(y_shift, original_len).astype(np.float32, copy=False)
+
+
+def _fit_length(y: np.ndarray, length: int) -> np.ndarray:
+    if len(y) < length:
+        return np.pad(y, (0, length - len(y)))
+    return y[:length]
 
 
 def _trim_silence(
@@ -166,7 +190,7 @@ def _pad_to_length(y: np.ndarray, pad_left: int, pad_right: int, length: int) ->
     if pad_left > 0 or pad_right > 0:
         y = np.pad(y, (pad_left, pad_right), mode="constant")
     if y.size != length:
-        y = _resample_linear(y.astype(np.float32, copy=False), length)
+        y = _fit_length(y, length)
     return y
 
 
@@ -204,16 +228,9 @@ def _pitch_shift_vocoder(y: np.ndarray, ratio: float, *, n_fft: int, hop: int) -
         hop = n_fft // 4
     spec = _stft(y, n_fft=n_fft, hop=hop)
     stretched = _phase_vocoder(spec, rate=1.0 / ratio, hop=hop)
-    y_stretch = _istft(stretched, hop=hop, length=int(len(y) / ratio))
-    return _resample_linear(y_stretch, len(y))
-
-
-def _resample_linear(y: np.ndarray, n_out: int) -> np.ndarray:
-    if y.size == 0 or n_out <= 0:
-        return np.zeros(max(0, n_out), dtype=np.float32)
-    x = np.linspace(0.0, 1.0, num=y.size, endpoint=False)
-    xi = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
-    return np.interp(xi, x, y).astype(np.float32)
+    length = max(1, round(len(y) * ratio))
+    y_stretch = _istft(stretched, hop=hop, length=length)
+    return _fit_length(soxr.resample(y_stretch, length, len(y)), len(y))
 
 
 def _stft(y: np.ndarray, *, n_fft: int, hop: int) -> np.ndarray:

@@ -1,23 +1,20 @@
 from __future__ import annotations
 
 import sys
-import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 import time
 from dataclasses import dataclass
-from collections import deque
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
-import sounddevice as sd
 
 from tune_coach.audio import AudioInput
-from tune_coach.calibration import CalibrationError, calibrate_do_from_stream
-from tune_coach.jianpu import JianpuAxis, JianpuQuantizer, TuningSystem
-from tune_coach.metronome import Metronome
-from tune_coach.pitch import PitchTracker, PitchTrackerConfig
+from tune_coach.jianpu import JianpuAxis, TuningSystem
+from tune_coach.realtime import RealtimeEngine
+from tune_coach.playback import render_clip, apply_fade
 from tune_coach.synth import Instrument, NoteSynth
-from tune_coach.voice_shift import pitch_shift_formant
+from tune_coach.voice_shift import warm_up
 
 
 @dataclass(frozen=True)
@@ -25,17 +22,6 @@ class UiConfig:
     window_seconds: float = 24.0
     tick_seconds: float = 1.0
     left_margin_seconds: float = 0.4
-    # Display delay to allow extra smoothing before rendering.
-    delay_seconds: float = 0.25
-    # Median window used for note stability detection.
-    smooth_window: int = 11
-    cent_smooth_window: int = 3
-    # Minimum count of the same note to accept it as stable.
-    stable_min_count: int = 7
-    # Extra confirmations required to switch to a new note.
-    switch_confirm: int = 3
-    # Short silence tolerance (seconds) before cutting the line.
-    silence_timeout: float = 0.2
 
 
 @dataclass(frozen=True)
@@ -50,7 +36,6 @@ class RecordingClip:
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    status_signal = QtCore.Signal(str, str)
     _SHIFT_DIGIT_KEYS = {
         QtCore.Qt.Key.Key_Exclam: 1,
         QtCore.Qt.Key.Key_At: 2,
@@ -85,75 +70,53 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._ui = UiConfig()
         self._audio = AudioInput()
-        self._pitch = PitchTracker(PitchTrackerConfig(sample_rate=self._audio.sample_rate))
-        self._quantizer: JianpuQuantizer | None = None
-        self._metronome = Metronome(sample_rate=self._audio.sample_rate)
-        self._synth = NoteSynth(sample_rate=self._audio.sample_rate)
-        self._processing_sample_rate = self._audio.sample_rate
-        self._held_keys: dict[int, str] = {}
+        self._engine = RealtimeEngine(sample_rate=self._audio.sample_rate)
+        self._quantizer = self._engine.quantizer
+        self._synth = NoteSynth(sample_rate=self._audio.sample_rate, block_size=512)
+        self._metronome = self._synth.metronome
+        self._audio.before_reset = self._synth.stop
+        self._devices = ThreadPoolExecutor(max_workers=1, thread_name_prefix="input")
+        self._renders = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice")
+        self._input_job: Future | None = None
+        self._closing_job: Future | None = None
+        self._render_job: Future | None = None
+        self._shift_cache: dict[tuple, np.ndarray] = {}
+        self._held_keys: dict[tuple[str, int], str] = {}
         self._recording = False
         self._recording_frames: list[np.ndarray] = []
         self._recording_samples = 0
-        self._recording_limit_samples = int(10 * self._audio.sample_rate)
-        self._recording_limit_hit = False
-        self._recording_lock = threading.Lock()
-        self._recorded_audio: np.ndarray | None = None
-        self._recorded_audio_sample_rate: int | None = None
-        self._recording_trace_start_time: float | None = None
         self._recorded_clip: RecordingClip | None = None
         self._current_clip: RecordingClip | None = None
         self._best_clip: RecordingClip | None = None
-        self._play_thread: threading.Thread | None = None
-        self._play_lock = threading.Lock()
-        self._clip_play_lock = threading.Lock()
-        self._clip_stream: sd.OutputStream | None = None
         self._clip_play_slot: str | None = None
-        self._clip_play_audio: np.ndarray | None = None
-        self._clip_play_index = 0
         self._clip_play_paused = False
-        self._clip_play_finished = False
         self._paused = False
-        self._pause_time: float | None = None
+        self._calibrating = False
+        self._elapsed = 0.0
+        self._last_sequence = 0
+        self._next_check = 0.0
+        self._recovery_count = 0
         self._shift_digit_keys = dict(self._SHIFT_DIGIT_KEYS)
         for name, degree in (("Key_Circumflex", 6), ("Key_Dead_Circumflex", 6)):
             key = getattr(QtCore.Qt.Key, name, None)
             if key is not None:
                 self._shift_digit_keys[key] = degree
 
-        self._start_time: float | None = None
         self._times: list[float] = []
         self._ys: list[float] = []
-        self._cent_times: list[float] = []
         self._cent_ys: list[float] = []
-        # Buffer for delayed rendering (time, value).
-        self._buffer = deque()
-        self._cent_buffer = deque()
-        # Short history for smoothing and stable note decision.
-        self._y_smooth = deque(maxlen=self._ui.smooth_window)
-        self._y_history = deque(maxlen=self._ui.smooth_window)
-        self._cent_smooth = deque(maxlen=self._ui.cent_smooth_window)
-        # Current stable note and candidate note for switching.
-        self._current_y: int | None = None
-        self._candidate_y: int | None = None
-        self._candidate_count = 0
-        # Track last voiced time to detect silence gaps.
-        self._last_voiced_time: float | None = None
-        self._last_output_nan = False
-        self._cent_last_output_nan = False
-        self._last_cent_value: float | None = None
-        self._last_cent_time: float | None = None
-        self._transition_start: float | None = None
-        self._transition_target: int | None = None
 
         self._build_ui()
-        self.status_signal.connect(self._set_status)
         self._apply_button_icons()
 
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(16)  # ~60 FPS UI update
         self._timer.timeout.connect(self._on_tick)
         self._clip_timer = QtCore.QTimer(self)
-        self._clip_timer.setInterval(50)
+        self._open_timer = QtCore.QTimer(self)
+        self._open_timer.setInterval(20)
+        self._open_timer.timeout.connect(self._finish_open)
+        self._clip_timer.setInterval(20)
         self._clip_timer.timeout.connect(self._on_clip_playback_tick)
         self._reset_second_lines()
         self._draw_saved_clip("best")
@@ -164,6 +127,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._apply_do_hz(self._DEFAULT_DO_HZ)
         self.plot.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         self.plot.setFocus()
+        self._renders.submit(warm_up)
 
     def _apply_button_icons(self) -> None:
         style = self.style()
@@ -273,9 +237,7 @@ class MainWindow(QtWidgets.QMainWindow):
             border="#594192",
         )
 
-    def _set_button_style(
-        self, button: QtWidgets.QPushButton, *, base: str, hover: str, border: str
-    ) -> None:
+    def _set_button_style(self, button: QtWidgets.QPushButton, *, base: str, hover: str, border: str) -> None:
         button.setStyleSheet(
             f"""
             QPushButton {{
@@ -328,9 +290,7 @@ class MainWindow(QtWidgets.QMainWindow):
         controls.addSpacing(12)
 
         self.tuning_combo = QtWidgets.QComboBox()
-        self.tuning_combo.addItems(
-            [TuningSystem.EQUAL_TEMPERAMENT.value, TuningSystem.JUST_INTONATION.value]
-        )
+        self.tuning_combo.addItems([TuningSystem.EQUAL_TEMPERAMENT.value, TuningSystem.JUST_INTONATION.value])
         self.tuning_combo.setCurrentText(TuningSystem.JUST_INTONATION.value)
         tuning_label = QtWidgets.QLabel("Tuning:")
         controls.addWidget(tuning_label)
@@ -410,13 +370,13 @@ class MainWindow(QtWidgets.QMainWindow):
         status_layout = QtWidgets.QHBoxLayout()
         self.status = QtWidgets.QLabel("Calibrate or enter Do (Hz).")
         self.status.setStyleSheet("color: #f5f5f5; font-weight: bold;")
-        self.do_label = QtWidgets.QLabel("Do:")
+        self.do_label = QtWidgets.QLabel("Base C:")
+        self.root_label = QtWidgets.QLabel()
         self.do_input = QtWidgets.QDoubleSpinBox()
-        self.do_input.setRange(0.0, 2000.0)
+        self.do_input.setRange(50.0, 800.0)
         self.do_input.setDecimals(1)
         self.do_input.setSingleStep(1.0)
         self.do_input.setSuffix(" Hz")
-        self.do_input.setSpecialValueText("-- Hz")
         self.do_input.setValue(0.0)
         self.do_input.setKeyboardTracking(False)
         self.do_input.setFixedWidth(140)
@@ -436,6 +396,7 @@ class MainWindow(QtWidgets.QMainWindow):
         status_layout.addSpacing(8)
         status_layout.addWidget(self.key_label)
         status_layout.addWidget(self.key_combo)
+        status_layout.addWidget(self.root_label)
         layout.addLayout(status_layout)
 
         pg.setConfigOptions(antialias=True)
@@ -627,323 +588,191 @@ class MainWindow(QtWidgets.QMainWindow):
             cent_curve.setData([], [])
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        try:
-            self._timer.stop()
-            self._clip_timer.stop()
-            self._audio.stop()
-            self._metronome.stop()
-            self._synth.stop()
-            self._stop_playback()
-            self._stop_saved_playback()
-        finally:
-            super().closeEvent(event)
-
-    def _refresh_audio_pipeline(self) -> None:
-        if not self._audio.is_running:
-            self._audio.refresh_default_input()
-        sample_rate = self._audio.sample_rate
-        if sample_rate == self._processing_sample_rate:
-            return
-        self._pitch = PitchTracker(PitchTrackerConfig(sample_rate=sample_rate))
-        self._metronome.stop()
-        self._metronome = Metronome(sample_rate=sample_rate)
+        QtWidgets.QApplication.instance().removeEventFilter(self)
+        self._timer.stop()
+        self._open_timer.stop()
+        self._clip_timer.stop()
+        self._closing_job = self._devices.submit(self._audio.stop)
+        self._devices.shutdown(wait=True)
+        # Prevent lazy imports racing interpreter shutdown after a quick exit.
+        self.hide()
+        self._renders.shutdown(wait=True, cancel_futures=True)
         self._synth.stop()
-        self._synth = NoteSynth(sample_rate=sample_rate)
-        self._synth.set_instrument(self.instrument_combo.currentText())
-        self._recording_limit_samples = int(10 * sample_rate)
-        self._processing_sample_rate = sample_rate
+        super().closeEvent(event)
 
-    def _start_audio_input(self, *, hard_reset: bool = False) -> bool:
-        if hard_reset:
-            self._audio.reset_backend()
-        elif not self._audio.is_running:
-            self._audio.refresh_default_input(force=True)
-        self._refresh_audio_pipeline()
-        try:
-            self._audio.start()
-        except Exception as exc:  # noqa: BLE001 - user-facing
-            self._set_status(f"Microphone unavailable: {exc}", "error")
-            return False
-        self._refresh_audio_pipeline()
-        return True
-
-    def _prime_audio_input(self) -> None:
-        if self._audio.is_running:
+    def _begin_open(self, *, recover: bool = False) -> None:
+        if self._input_job is not None:
             return
-        self._audio.refresh_default_input(force=True)
-        self._refresh_audio_pipeline()
-
-    @QtCore.Slot()
-    def _on_calibrate(self) -> None:
-        if self._timer.isActive():
-            self._stop_listening()
-        self._audio.reset_backend()
-        self._refresh_audio_pipeline()
-        self._set_status("Calibrating... sing Do now.", "info")
-        QtWidgets.QApplication.processEvents()
-        try:
-            do_hz = calibrate_do_from_stream(
-                audio=self._audio,
-                pitch=self._pitch,
-                seconds=4.0,
-            )
-        except CalibrationError:
-            self._set_status("Calibration failed", "error")
-            self._quantizer = None
-            self._set_do_input(0.0)
-            return
-        except Exception as exc:  # noqa: BLE001 - user-facing
-            self._set_status(f"Calibration failed: {exc}", "error")
-            self._quantizer = None
-            self._set_do_input(0.0)
-            return
-
-        self._apply_do_hz(do_hz)
-        self._update_preset_radios(do_hz)
-
-    @QtCore.Slot()
-    def _on_start(self) -> None:
-        if self._quantizer is None:
-            self._set_status("Calibrate or enter Do (Hz).", "error")
-            return
-
-        if not self._start_audio_input(hard_reset=True):
-            return
-
-        self._reset_trace()
-        self._start_time = time.monotonic()
-        self._paused = False
-        self._pause_time = None
+        self._timer.stop()
+        self._stop_playback()
+        self._release_all_notes()
         self.btn_start.setEnabled(False)
-        self.btn_pause.setEnabled(True)
-        self._set_pause_icon(paused=False)
         self.btn_stop.setEnabled(True)
+        self.btn_pause.setEnabled(False)
         self.btn_calibrate.setEnabled(False)
-        self.btn_record.setEnabled(True)
-        self.btn_play.setEnabled(self._recorded_audio is not None)
-        self.btn_save_current.setEnabled(self._recorded_clip is not None)
-        self._set_status("Listening...", "info")
+        self.btn_record.setEnabled(False)
+        self.btn_play.setEnabled(False)
+        self.chk_metronome.setEnabled(False)
+        self._set_status("Reconnecting microphone..." if recover else "Opening microphone...", "info")
+        # All microphone operations are serialized, even during rapid Stop/Start.
+        if recover:
+            self._closing_job = self._devices.submit(self._audio.stop)
+        self._input_job = self._devices.submit(self._audio.start)
+        self._open_timer.start()
+
+    def _finish_open(self) -> None:
+        if self._input_job is None or not self._input_job.done():
+            return
+        job, self._input_job = self._input_job, None
+        self._open_timer.stop()
+        self.chk_metronome.setEnabled(True)
+        try:
+            job.result()
+        except Exception as exc:
+            self._stop_listening()
+            self._set_status(f"Microphone unavailable: {exc}", "error")
+            return
+        self._last_sequence = 0
+        self._next_check = time.monotonic() + 1.0
+        self._engine = RealtimeEngine(
+            sample_rate=self._audio.sample_rate,
+            do_hz=self._quantizer.do_hz,
+            tuning=self._quantizer.tuning,
+            key_semitone=self._quantizer.key_semitone,
+        )
+        self._paused = False
+        self._set_pause_icon(paused=False)
+        if self._calibrating:
+            self._engine.start_calibration(self._elapsed)
+            self._set_status("Sing 1 in the selected key (4s)...", "info")
+        else:
+            self.btn_pause.setEnabled(True)
+            self.btn_record.setEnabled(True)
+            self.btn_play.setEnabled(self._recorded_clip is not None)
+            self._set_status("Listening...", "info")
+            if self.chk_metronome.isChecked():
+                self._on_metronome_toggle(True)
         self._timer.start()
 
-        self._reset_second_lines()
+    def _enable_config(self, enabled: bool) -> None:
+        for widget in (self.key_combo, self.tuning_combo, self.do_input, self.radio_male, self.radio_female):
+            widget.setEnabled(enabled)
 
-    @QtCore.Slot()
+    def _on_calibrate(self) -> None:
+        self._calibrating = True
+        self._elapsed = 0.0
+        self._enable_config(False)
+        self._metronome.stop()
+        self._begin_open()
+
+    def _on_start(self) -> None:
+        self._elapsed = 0.0
+        self._recovery_count = 0
+        self._reset_trace()
+        self._begin_open()
+
     def _on_stop(self) -> None:
         self._stop_listening()
 
-    @QtCore.Slot()
     def _on_pause_clicked(self) -> None:
-        if not self._timer.isActive() and not self._paused:
-            return
         if self._paused:
             self._resume_listening()
-        else:
+        elif self._timer.isActive() and not self._calibrating:
             self._pause_listening()
 
     def _pause_listening(self) -> None:
-        if self._paused or not self._timer.isActive():
-            return
         self._paused = True
-        self._pause_time = time.monotonic()
         self._timer.stop()
-        self._audio.stop()
-        self._audio.set_tap(None)
-        if self._recording:
-            self._stop_recording(cancel=True)
+        self._closing_job = self._devices.submit(self._audio.stop)
+        self._stop_recording(cancel=True)
         self._stop_playback()
         self._metronome.stop()
         self.btn_record.setEnabled(False)
         self.btn_play.setEnabled(False)
         self._set_pause_icon(paused=True)
         self._set_status("Paused", "info")
-        self._y_smooth.clear()
-        self._y_history.clear()
-        self._cent_smooth.clear()
-        self._current_y = None
-        self._candidate_y = None
-        self._candidate_count = 0
-        self._last_voiced_time = None
-        self._last_output_nan = False
-        self._cent_last_output_nan = False
 
     def _resume_listening(self) -> None:
-        if not self._paused:
-            return
-        if not self._start_audio_input(hard_reset=True):
-            return
-        now = time.monotonic()
-        if self._pause_time is not None and self._start_time is not None:
-            self._start_time += now - self._pause_time
-        self._paused = False
-        self._pause_time = None
-        if self.chk_metronome.isChecked():
-            self._metronome.set_bpm(int(self.spin_bpm.value()))
-            self._metronome.start()
-        self._timer.start()
-        self.btn_record.setEnabled(True)
-        self.btn_play.setEnabled(self._recorded_audio is not None)
-        self._set_pause_icon(paused=False)
-        self._set_status("Listening...", "info")
+        if self._paused:
+            self._begin_open()
 
-    @QtCore.Slot(bool)
+    def _output_busy(self) -> bool:
+        return (
+            self._input_job is not None
+            or self._calibrating
+            or (self._closing_job is not None and not self._closing_job.done())
+        )
+
     def _on_metronome_toggle(self, enabled: bool) -> None:
+        if enabled and self._output_busy():
+            self.chk_metronome.setChecked(False)
+            return
         if enabled:
-            self._metronome.set_bpm(int(self.spin_bpm.value()))
+            try:
+                self._synth.start()
+            except Exception as exc:
+                self.chk_metronome.setChecked(False)
+                self._set_status(f"Audio unavailable: {exc}", "error")
+                return
+            self._metronome.set_bpm(self.spin_bpm.value())
             self._metronome.start()
         else:
             self._metronome.stop()
+        self.plot.setFocus()
 
-    @QtCore.Slot(int)
     def _on_bpm_change(self, bpm: int) -> None:
         self._metronome.set_bpm(int(bpm))
 
     @QtCore.Slot(bool)
     def _on_cent_curve_toggle(self, enabled: bool) -> None:
-        self._cent_curve.setVisible(bool(enabled))
-        self._cent_times.clear()
-        self._cent_ys.clear()
-        self._cent_buffer.clear()
-        self._cent_smooth.clear()
-        self._cent_last_output_nan = False
-        self._last_cent_value = None
-        self._last_cent_time = None
-        self._transition_start = None
-        self._transition_target = None
-        if not enabled:
-            self._cent_curve.setData([], [])
+        self._cent_curve.setVisible(enabled)
 
     def _on_record_start(self) -> None:
-        if not self._timer.isActive():
-            self._set_status("Press Start before recording.", "error")
+        if not self._timer.isActive() or self._calibrating or self._recording:
             return
-        if self._recording:
-            return
-        with self._recording_lock:
-            self._recording_frames.clear()
-            self._recording_samples = 0
-        self._recording_limit_hit = False
-        self._recorded_clip = None
-        self.btn_save_current.setEnabled(False)
-        self._recording_trace_start_time = self._session_elapsed()
+        self._stop_playback()
+        self._consume_audio()
+        self._recording_frames.clear()
+        self._recording_samples = 0
+        self._recording_trace_start_time = self._elapsed
         self._recording = True
-        self._audio.set_tap(self._record_tap)
+        self._enable_config(False)
+        self.btn_play.setEnabled(False)
+        self.btn_save_current.setEnabled(False)
         self._set_status("Recording...", "info")
 
     def _on_record_stop(self) -> None:
         if self._recording:
+            self._consume_audio()
             self._stop_recording()
 
     def _stop_recording(self, *, cancel: bool = False) -> None:
-        self._audio.set_tap(None)
-        if not self._recording and not cancel:
-            return
-        self._recording = False
-        if cancel:
-            with self._recording_lock:
-                self._recording_frames.clear()
-                self._recording_samples = 0
-            self._recorded_audio = None
-            self._recorded_audio_sample_rate = None
-            self._recorded_clip = None
-            self._recording_trace_start_time = None
-            self.btn_save_current.setEnabled(False)
-            return
-        with self._recording_lock:
-            frames = list(self._recording_frames)
-            self._recording_frames.clear()
-            self._recording_samples = 0
-        if not frames:
-            self._recorded_audio = None
-            self._recorded_audio_sample_rate = None
-            self._recorded_clip = None
-            self._recording_trace_start_time = None
-            self._set_status("Listening...", "info")
-            self.btn_play.setEnabled(False)
-            self.btn_save_current.setEnabled(False)
-            return
-        self._recorded_audio = np.concatenate(frames).astype(np.float32, copy=False)
-        self._recorded_audio_sample_rate = self._audio.sample_rate
-        trace_start_time = self._recording_trace_start_time
-        trace_end_time = self._session_elapsed()
-        self._recorded_clip = self._build_recording_clip(
-            self._recorded_audio,
-            int(self._recorded_audio_sample_rate),
-            trace_start_time,
-            trace_end_time,
-        )
-        self._recording_trace_start_time = None
-        self.btn_play.setEnabled(True)
-        self.btn_save_current.setEnabled(self._recorded_clip is not None)
-        self._set_status("Listening...", "info")
-
-    def _record_tap(self, frame: np.ndarray) -> None:
         if not self._recording:
             return
-        with self._recording_lock:
-            self._recording_frames.append(frame.copy())
-            self._recording_samples += frame.size
-            if self._recording_samples >= self._recording_limit_samples:
-                self._recording_limit_hit = True
-
-    def _session_elapsed(self) -> float:
-        if self._start_time is None:
-            return 0.0
-        return max(0.0, time.monotonic() - self._start_time)
-
-    def _build_recording_clip(
-        self,
-        audio: np.ndarray,
-        sample_rate: int,
-        start_time: float | None,
-        end_time: float,
-    ) -> RecordingClip:
-        duration = max(float(audio.size) / max(1, sample_rate), 0.001)
-        if start_time is None:
-            start_time = max(0.0, end_time - duration)
-        duration = max(duration, max(0.001, end_time - start_time))
-        end_time = start_time + duration
-
-        times, ys = self._trace_snapshot(self._times, self._ys, self._buffer, start_time, end_time)
-        cent_times, cent_ys = self._trace_snapshot(
-            self._cent_times,
-            self._cent_ys,
-            self._cent_buffer,
-            start_time,
-            end_time,
-        )
-        return RecordingClip(
-            audio=audio.copy(),
-            sample_rate=int(sample_rate),
-            times=times,
-            ys=ys,
-            cent_times=cent_times,
-            cent_ys=cent_ys,
-            duration=duration,
-        )
-
-    def _trace_snapshot(
-        self,
-        times: list[float],
-        values: list[float],
-        buffered: deque,
-        start_time: float,
-        end_time: float,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        pairs = [(float(t), float(v)) for t, v in zip(times, values)]
-        pairs.extend((float(t), float(v)) for t, v in buffered)
-        if not pairs:
-            return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
-        pairs.sort(key=lambda item: item[0])
-        filtered = [
-            (max(0.0, t - start_time), v)
-            for t, v in pairs
-            if start_time <= t <= end_time
-        ]
-        if not filtered:
-            return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
-        out_times = np.array([t for t, _ in filtered], dtype=np.float32)
-        out_values = np.array([v for _, v in filtered], dtype=np.float32)
-        return out_times, out_values
+        self._recording = False
+        self._enable_config(True)
+        if not cancel and self._recording_frames:
+            audio = np.concatenate(self._recording_frames)
+            sr = self._audio.sample_rate
+            duration = len(audio) / sr
+            start = self._recording_trace_start_time
+            times = np.array(self._times) - start
+            mask = (times > 0) & (times <= duration + 1e-6)
+            ts = times[mask].astype(np.float32)
+            self._recorded_clip = RecordingClip(
+                audio,
+                sr,
+                ts,
+                np.asarray(self._ys, dtype=np.float32)[mask],
+                ts.copy(),
+                np.asarray(self._cent_ys, dtype=np.float32)[mask],
+                duration,
+            )
+            self._shift_cache.clear()
+        self._recording_frames.clear()
+        self.btn_play.setEnabled(self._recorded_clip is not None)
+        self.btn_save_current.setEnabled(self._recorded_clip is not None)
+        self._set_status("Listening...", "info")
 
     def _clone_clip(self, clip: RecordingClip) -> RecordingClip:
         return RecordingClip(
@@ -961,7 +790,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_status("Record something first.", "error")
             return
         if self._clip_play_slot == "current":
-            self._stop_saved_playback()
+            self._stop_playback()
         self._current_clip = self._clone_clip(self._recorded_clip)
         self._draw_saved_clip("current")
         if self._best_clip is None:
@@ -975,262 +804,100 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_status("Save a Current recording first.", "error")
             return
         if self._clip_play_slot == "best":
-            self._stop_saved_playback()
+            self._stop_playback()
         self._best_clip = self._clone_clip(self._current_clip)
         self._draw_saved_clip("best")
         self._update_clip_buttons()
         self._set_status("Promoted Current to Best", "info")
 
     def _on_play(self) -> None:
-        if not self._timer.isActive():
-            self._set_status("Press Start before playback.", "error")
+        clip = self._recorded_clip
+        if clip is None or not self._timer.isActive() or self._recording or self._calibrating:
             return
-        if self._recorded_audio is None:
-            self._set_status("Record something first.", "error")
+        self._stop_playback()
+        steps = self.spin_shift.value()
+        if not steps:
+            # An unshifted take must not queue behind a cold DSP import.
+            self._play_audio("recording", apply_fade(clip.audio, 8.0, clip.sample_rate), clip.sample_rate)
             return
-        with self._play_lock:
-            if self._play_thread is not None and self._play_thread.is_alive():
-                return
-            self._stop_saved_playback()
-            self._set_status("Processing...", "info")
-            audio = self._recorded_audio.copy()
-            sample_rate = int(self._recorded_audio_sample_rate or self._audio.sample_rate)
-            steps = int(self.spin_shift.value())
-            self._play_thread = threading.Thread(
-                target=self._render_and_play, args=(audio, steps, sample_rate), daemon=True
-            )
-            self._play_thread.start()
+        key = (steps, self._quantizer)
+        if key in self._shift_cache:
+            self._play_audio("recording", self._shift_cache[key], clip.sample_rate)
+            return
+        self._set_status("Processing...", "info")
+        self._render_key = key
+        self._render_job = self._renders.submit(
+            render_clip,
+            clip.audio,
+            clip.sample_rate,
+            steps,
+            self._quantizer,
+        )
+        self._clip_timer.start()
 
-    def _render_and_play(self, audio: np.ndarray, steps: int, sample_rate: int) -> None:
+    def _play_audio(self, slot: str, audio: np.ndarray, sample_rate: int) -> None:
+        if self._output_busy():
+            return
         try:
-            start = time.monotonic()
-            ratio = self._degree_shift_ratio(audio, steps, sample_rate)
-            shifted = pitch_shift_formant(audio, sample_rate, ratio)
-            if shifted.size == 0:
-                self._set_status_async("Playback failed (empty audio).", "error")
-                return
-            shifted = self._match_rms(shifted, audio, max_gain=6.0)
-            shifted = self._apply_fade(shifted, ms=8.0, sample_rate=sample_rate)
-            elapsed = time.monotonic() - start
-            if elapsed > 8.0:
-                self._set_status_async(f"Processing slow ({elapsed:.1f}s).", "error")
-            self._set_status_async("Playing...", "info")
-            sd.play(shifted, samplerate=sample_rate, blocking=True)
-            self._set_status_async("Listening...", "info")
-        except Exception as exc:  # noqa: BLE001 - user-facing
-            self._set_status_async(f"Playback failed: {exc}", "error")
-
-    def _match_rms(self, audio: np.ndarray, ref: np.ndarray, *, max_gain: float) -> np.ndarray:
-        if audio.size == 0 or ref.size == 0:
-            return audio
-        rms_audio = self._percentile_rms(audio, 90.0)
-        rms_ref = self._percentile_rms(ref, 90.0)
-        if rms_audio < 1e-6 or rms_ref < 1e-6:
-            return audio
-        gain = rms_ref / rms_audio
-        gain = float(max(0.3, min(max_gain, gain)))
-        out = audio * gain
-        peak = float(np.max(np.abs(out))) if out.size else 0.0
-        if peak > 0.99:
-            out = out / peak * 0.99
-        return out
-
-    def _percentile_rms(self, audio: np.ndarray, percentile: float) -> float:
-        if audio.size == 0:
-            return 0.0
-        hop = max(256, self._audio.block_size)
-        window = max(hop, 1024)
-        x = audio.astype(np.float32, copy=False)
-        rms_list: list[float] = []
-        for i in range(0, len(x) - window + 1, hop):
-            frame = x[i : i + window]
-            rms = float(np.sqrt(np.mean(np.square(frame))))
-            rms_list.append(rms)
-        if not rms_list:
-            return float(np.sqrt(np.mean(np.square(x))))
-        return float(np.percentile(np.array(rms_list, dtype=np.float32), percentile))
-
-    def _apply_fade(self, audio: np.ndarray, *, ms: float, sample_rate: int) -> np.ndarray:
-        if audio.size == 0:
-            return audio
-        n = int((ms / 1000.0) * sample_rate)
-        n = max(1, min(n, audio.size // 2))
-        out = audio.copy()
-        fade_in = np.linspace(0.0, 1.0, n, endpoint=False, dtype=np.float32)
-        fade_out = np.linspace(1.0, 0.0, n, endpoint=False, dtype=np.float32)
-        out[:n] *= fade_in
-        out[-n:] *= fade_out
-        return out
-
-    def _set_status_async(self, text: str, kind: str) -> None:
-        self.status_signal.emit(text, kind)
-
-    def _estimate_recording_pitch(self, audio: np.ndarray, sample_rate: int) -> float | None:
-        tracker = PitchTracker(PitchTrackerConfig(sample_rate=sample_rate))
-        hop = self._audio.block_size
-        hz_list: list[float] = []
-        for i in range(0, len(audio), hop):
-            frame = audio[i : i + hop]
-            if frame.size == 0:
-                continue
-            hz = tracker.process(frame)
-            if hz is not None:
-                hz_list.append(hz)
-        if not hz_list:
-            return None
-        return float(np.median(np.array(hz_list, dtype=np.float32)))
-
-    def _degree_shift_ratio(self, audio: np.ndarray, steps: int, sample_rate: int) -> float:
-        if steps == 0:
-            return 1.0
-        quantizer = self._quantizer
-        if quantizer is None:
-            quantizer = JianpuQuantizer(do_hz=self._DEFAULT_DO_HZ, tuning=TuningSystem.JUST_INTONATION)
-        base_hz = self._estimate_recording_pitch(audio, sample_rate)
-        if base_hz is None or base_hz <= 0:
-            return float(2.0 ** ((2 * steps) / 12.0))
-        nearest = quantizer.nearest_degree(base_hz)
-        if nearest is None:
-            return float(2.0 ** ((2 * steps) / 12.0))
-        degree, octave = nearest
-        new_degree, octave_shift = self._shift_degree(degree, steps)
-        target = quantizer.degree_hz(new_degree, octave=octave + octave_shift)
-        if target is None:
-            return float(2.0 ** ((2 * steps) / 12.0))
-        return float(target / base_hz)
-
-    def _shift_degree(self, degree: int, steps: int) -> tuple[int, int]:
-        idx = (degree - 1) + steps
-        octave_shift = idx // 7
-        new_idx = idx % 7
-        return int(new_idx + 1), int(octave_shift)
+            self._synth.play(audio, sample_rate)
+        except Exception as exc:
+            self._set_status(f"Playback failed: {exc}", "error")
+            return
+        self._clip_play_slot = slot
+        self._set_status(f"Playing {slot.title()}", "info")
+        self._update_clip_buttons()
+        self._clip_timer.start()
 
     def _stop_playback(self) -> None:
-        sd.stop()
+        # Only this timer may consume a render result. Detaching a running
+        # future makes Stop final, even if an in-progress DSP call can't exit.
+        self._clip_timer.stop()
+        if self._render_job is not None:
+            self._render_job.cancel()
+            self._render_job = None
+        self._synth.stop_clip()
+        self._clip_play_slot = None
+        self._clip_play_paused = False
+        self._update_clip_buttons()
 
     def _on_saved_clip_replay(self, slot: str) -> None:
-        clip = self._clip_for_slot(slot)
-        if clip is None:
-            self._set_status("No saved recording in this slot.", "error")
+        clip = self._best_clip if slot == "best" else self._current_clip
+        if clip is None or self._recording:
             return
-        self._start_saved_playback(slot, clip, restart=True)
+        self._stop_playback()
+        audio = apply_fade(clip.audio, 4.0, clip.sample_rate)
+        self._play_audio(slot, audio, clip.sample_rate)
 
     def _on_saved_clip_play_pause(self, slot: str) -> None:
-        clip = self._clip_for_slot(slot)
-        if clip is None:
-            self._set_status("No saved recording in this slot.", "error")
+        if self._clip_play_slot != slot or not self._synth.has_clip:
+            self._on_saved_clip_replay(slot)
             return
-        with self._clip_play_lock:
-            if self._clip_play_slot == slot and self._clip_stream is not None:
-                self._clip_play_paused = not self._clip_play_paused
-                paused = self._clip_play_paused
-            else:
-                paused = False
-        if self._clip_play_slot == slot and self._clip_stream is not None and paused:
-            self._set_status(f"{slot.title()} playback paused", "info")
-            self._update_clip_buttons()
-            return
-        if self._clip_play_slot == slot and self._clip_stream is not None and not paused:
-            self._set_status(f"Playing {slot.title()}", "info")
-            self._update_clip_buttons()
-            return
-        self._start_saved_playback(slot, clip, restart=False)
-
-    def _clip_for_slot(self, slot: str) -> RecordingClip | None:
-        return self._best_clip if slot == "best" else self._current_clip
-
-    def _start_saved_playback(self, slot: str, clip: RecordingClip, *, restart: bool) -> None:
-        self._stop_playback()
-        self._stop_saved_playback(clear_status=False)
-        audio = clip.audio.astype(np.float32, copy=True)
-        if audio.size == 0:
-            self._set_status("Saved recording is empty.", "error")
-            return
-        if audio.ndim != 1:
-            audio = np.reshape(audio, (-1,)).astype(np.float32, copy=False)
-        audio = self._apply_fade(audio, ms=4.0, sample_rate=clip.sample_rate)
-
-        with self._clip_play_lock:
-            self._clip_play_slot = slot
-            self._clip_play_audio = audio
-            self._clip_play_index = 0 if restart else min(self._clip_play_index, audio.size - 1)
-            self._clip_play_paused = False
-            self._clip_play_finished = False
-
-        def callback(outdata, frames, _time_info, _status) -> None:
-            outdata.fill(0)
-            with self._clip_play_lock:
-                if (
-                    self._clip_play_paused
-                    or self._clip_play_audio is None
-                    or self._clip_play_slot != slot
-                ):
-                    return
-                start = self._clip_play_index
-                end = min(start + frames, int(self._clip_play_audio.size))
-                chunk = self._clip_play_audio[start:end]
-                if chunk.size:
-                    outdata[: chunk.size, 0] = chunk
-                self._clip_play_index = end
-                if end >= int(self._clip_play_audio.size):
-                    self._clip_play_finished = True
-
-        try:
-            stream = sd.OutputStream(
-                samplerate=int(clip.sample_rate),
-                channels=1,
-                dtype="float32",
-                callback=callback,
-            )
-            with self._clip_play_lock:
-                self._clip_stream = stream
-            stream.start()
-            self._clip_timer.start()
-            self._set_status(f"Playing {slot.title()}", "info")
-        except Exception as exc:  # noqa: BLE001 - user-facing
-            with self._clip_play_lock:
-                self._clip_stream = None
-                self._clip_play_slot = None
-                self._clip_play_audio = None
-                self._clip_play_index = 0
-                self._clip_play_paused = False
-                self._clip_play_finished = False
-            self._set_status(f"Playback failed: {exc}", "error")
+        self._clip_play_paused = not self._clip_play_paused
+        self._synth.pause_clip(self._clip_play_paused)
         self._update_clip_buttons()
-
-    def _stop_saved_playback(self, *, clear_status: bool = True) -> None:
-        with self._clip_play_lock:
-            stream = self._clip_stream
-            self._clip_stream = None
-            self._clip_play_slot = None
-            self._clip_play_audio = None
-            self._clip_play_index = 0
-            self._clip_play_paused = False
-            self._clip_play_finished = False
-        if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                pass
-        if self._clip_stream is None:
-            self._clip_timer.stop()
-        if clear_status:
-            if self._timer.isActive():
-                self._set_status("Listening...", "info")
-            else:
-                self._set_status("Ready to listen", "ready")
-        self._update_clip_buttons()
+        self._set_status("Paused" if self._clip_play_paused else f"Playing {slot.title()}", "info")
 
     def _on_clip_playback_tick(self) -> None:
-        with self._clip_play_lock:
-            finished = self._clip_play_finished
-            slot = self._clip_play_slot
-        if not finished:
-            return
-        self._stop_saved_playback(clear_status=False)
-        if slot is not None:
-            self._set_status(f"{slot.title()} playback finished", "info")
+        job = self._render_job
+        if job is not None:
+            if not job.done():
+                return
+            self._render_job = None
+            self._clip_timer.stop()
+            try:
+                result = job.result()
+            except Exception as exc:
+                self._set_status(f"Playback failed: {exc}", "error")
+                return
+            if self._recorded_clip is None:
+                return
+            if len(self._shift_cache) >= 5:
+                self._shift_cache.pop(next(iter(self._shift_cache)))
+            self._shift_cache[self._render_key] = result
+            self._play_audio("recording", result, self._recorded_clip.sample_rate)
+        elif not self._synth.has_clip:
+            self._stop_playback()
+            self._set_status("Listening..." if self._timer.isActive() else "Playback finished", "info")
 
     def _update_clip_buttons(self) -> None:
         has_best = self._best_clip is not None
@@ -1242,11 +909,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_current_promote.setEnabled(has_current)
         self.btn_save_current.setEnabled(self._recorded_clip is not None)
 
-        with self._clip_play_lock:
-            slot = self._clip_play_slot
-            paused = self._clip_play_paused
-            active = self._clip_stream is not None
-
+        slot = self._clip_play_slot
+        paused = self._clip_play_paused
+        active = self._synth.has_clip
         for button, button_slot in (
             (self.btn_best_play_pause, "best"),
             (self.btn_current_play_pause, "current"),
@@ -1264,26 +929,10 @@ class MainWindow(QtWidgets.QMainWindow):
             button.setIcon(self.style().standardIcon(icon))
 
     def _on_tuning_change(self, text: str) -> None:
-        tuning = self._parse_tuning(text)
-        if self._quantizer is not None:
-            self._quantizer = JianpuQuantizer(
-                do_hz=self._quantizer.do_hz,
-                octave_gap=self._quantizer.octave_gap,
-                tuning=tuning,
-                key_semitone=self._quantizer.key_semitone,
-            )
-            self._reset_trace()
+        self._apply_do_hz(self._quantizer.do_hz)
 
     def _on_key_change(self, text: str) -> None:
-        key_semitone = self._parse_key_semitone(text)
-        if self._quantizer is not None:
-            self._quantizer = JianpuQuantizer(
-                do_hz=self._quantizer.do_hz,
-                octave_gap=self._quantizer.octave_gap,
-                tuning=self._quantizer.tuning,
-                key_semitone=key_semitone,
-            )
-            self._reset_trace()
+        self._apply_do_hz(self._quantizer.do_hz)
 
     def _on_instrument_change(self, text: str) -> None:
         self._synth.set_instrument(text)
@@ -1302,20 +951,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_preset_radios(do_hz)
 
     def _apply_do_hz(self, do_hz: float) -> None:
-        if self._timer.isActive():
-            self._stop_listening()
-        tuning = self._parse_tuning(self.tuning_combo.currentText())
-        key_semitone = self._parse_key_semitone(self.key_combo.currentText())
-        self._quantizer = JianpuQuantizer(
+        previous = self._quantizer
+        self._engine.set_config(
             do_hz=do_hz,
-            octave_gap=0,
-            tuning=tuning,
-            key_semitone=key_semitone,
+            tuning=self._parse_tuning(self.tuning_combo.currentText()),
+            key_semitone=self._parse_key_semitone(self.key_combo.currentText()),
         )
+        self._quantizer = self._engine.quantizer
         self._set_do_input(do_hz)
-        self._reset_trace()
-        self._set_status("Ready to listen", "ready")
-        self.btn_start.setEnabled(True)
+        self.root_label.setText(f"1 = {self._quantizer.root_hz:.1f} Hz")
+        if previous != self._quantizer:
+            self._stop_playback()
+            self._reset_trace()
+        if not self._timer.isActive() and self._input_job is None and not self._paused:
+            self._set_status("Ready to listen", "ready")
+            self.btn_start.setEnabled(True)
 
     def _parse_key_semitone(self, text: str) -> int:
         for label, semitone in self._KEY_OPTIONS:
@@ -1326,10 +976,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def _update_preset_radios(self, do_hz: float) -> None:
         is_male = abs(do_hz - self._DEFAULT_DO_HZ) <= 0.1
         is_female = abs(do_hz - self._FEMALE_DO_HZ) <= 0.1
+        blockers = [QtCore.QSignalBlocker(w) for w in (self.radio_male, self.radio_female)]
         self._preset_group.setExclusive(False)
         self.radio_male.setChecked(is_male)
         self.radio_female.setChecked(is_female)
         self._preset_group.setExclusive(True)
+        del blockers
 
     def _set_do_input(self, do_hz: float) -> None:
         self.do_input.blockSignals(True)
@@ -1337,7 +989,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.do_input.blockSignals(False)
 
     def _on_plot_click(self, event) -> None:
-        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+        if self._calibrating or event.button() != QtCore.Qt.MouseButton.LeftButton:
             return
         if not self._timer.isActive() and not self._paused:
             return
@@ -1373,46 +1025,32 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reset_trace(self) -> None:
         self._times.clear()
         self._ys.clear()
-        self._cent_times.clear()
         self._cent_ys.clear()
-        self._buffer.clear()
-        self._cent_buffer.clear()
-        self._y_smooth.clear()
-        self._y_history.clear()
-        self._cent_smooth.clear()
-        self._current_y = None
-        self._candidate_y = None
-        self._candidate_count = 0
-        self._last_voiced_time = None
-        self._last_output_nan = False
-        self._cent_last_output_nan = False
-        self._last_cent_value = None
-        self._last_cent_time = None
-        self._transition_start = None
-        self._transition_target = None
+        self._curve.setData([], [])
+        self._cent_curve.setData([], [])
+        self._scatter.setData([], [])
 
     def _stop_listening(self) -> None:
         self._timer.stop()
-        self._audio.stop()
-        self._audio.set_tap(None)
-        if self._recording:
-            self._stop_recording(cancel=True)
+        self._open_timer.stop()
+        self._input_job = None
+        self._closing_job = self._devices.submit(self._audio.stop)
+        self._stop_recording(cancel=True)
         self._stop_playback()
-        self._stop_saved_playback(clear_status=False)
+        self._metronome.stop()
         self._paused = False
-        self._pause_time = None
-        self.btn_start.setEnabled(self._quantizer is not None)
+        self._calibrating = False
+        self._engine.reset()
+        self._enable_config(True)
+        self.chk_metronome.setEnabled(True)
+        self.btn_start.setEnabled(True)
         self.btn_pause.setEnabled(False)
         self._set_pause_icon(paused=False)
         self.btn_stop.setEnabled(False)
         self.btn_calibrate.setEnabled(True)
         self.btn_record.setEnabled(False)
         self.btn_play.setEnabled(False)
-        self.btn_save_current.setEnabled(self._recorded_clip is not None)
-        if self._quantizer is None:
-            self._set_status("Calibrate or enter Do (Hz).", "error")
-        else:
-            self._set_status("Ready to listen", "ready")
+        self._set_status("Ready to listen", "ready")
 
     def _reset_second_lines(self) -> None:
         for line in self._second_lines:
@@ -1448,163 +1086,70 @@ class MainWindow(QtWidgets.QMainWindow):
             self.plot.addItem(line)
             self._ref_lines.append(line)
 
-    def _backfill_buffer(self, start_time: float, y_value: int) -> None:
-        if not self._buffer:
-            return
-        updated = deque()
-        for bt, by in self._buffer:
-            if bt >= start_time:
-                updated.append((bt, float(y_value)))
-            else:
-                updated.append((bt, by))
-        self._buffer = updated
-
     def _on_tick(self) -> None:
-        if self._start_time is None or self._quantizer is None:
-            return
-
         now = time.monotonic()
-        t = now - self._start_time
-
-        if self._recording_limit_hit:
-            self._recording_limit_hit = False
-            self._stop_recording()
-
-        pitch_hz: float | None = None
-        observed_y: int | None = None
-        frame = self._audio.read_latest()
-        if frame is not None:
-            pitch_hz = self._pitch.process(frame)
-            if pitch_hz is not None:
-                y = self._quantizer.quantize_to_y(pitch_hz)
-                if y is not None:
-                    self._y_smooth.append(y)
-                    if len(self._y_smooth) >= 3:
-                        y_sm = int(np.median(np.array(self._y_smooth, dtype=np.float32)))
-                    else:
-                        y_sm = y
-                    observed_y = y_sm
-                    self._y_history.append(y_sm)
-                    self._last_voiced_time = t
+        if now >= self._next_check:
+            self._next_check = now + 0.35
+            if not self._audio.healthy():
+                self._stop_recording(cancel=True)
+                if self._calibrating or self._recovery_count >= 2:
+                    self._stop_listening()
+                    self._set_status("Microphone interrupted. Check the input and press Start.", "error")
                 else:
-                    self._y_smooth.clear()
-            else:
-                self._y_smooth.clear()
-                if self.chk_cent_curve.isChecked():
-                    self._cent_smooth.clear()
+                    self._recovery_count += 1
+                    self._begin_open(recover=True)
+                return
+        self._consume_audio()
 
-        if observed_y is not None:
-            if self._current_y is None:
-                if self._transition_target != observed_y:
-                    self._transition_start = t
-                    self._transition_target = observed_y
-            elif observed_y != self._current_y:
-                if self._transition_target != observed_y:
-                    self._transition_start = t
-                    self._transition_target = observed_y
-            else:
-                self._transition_start = None
-                self._transition_target = None
-
-        cent_y: float | None = None
-        if self.chk_cent_curve.isChecked() and pitch_hz is not None:
-            cent_y = self._quantizer.continuous_y(pitch_hz)
-            if cent_y is not None:
-                self._cent_smooth.append(cent_y)
-                if len(self._cent_smooth) >= 3:
-                    cent_y = float(np.median(np.array(self._cent_smooth, dtype=np.float32)))
-                self._last_cent_value = cent_y
-                self._last_cent_time = t
-            else:
-                self._cent_smooth.clear()
-
-        # Decide output note based on stable trend within the recent window.
-        output_y: float | None = None
-        if self._last_voiced_time is not None and (t - self._last_voiced_time) <= self._ui.silence_timeout:
-            if len(self._y_history) >= self._ui.stable_min_count:
-                vals, counts = np.unique(np.array(self._y_history, dtype=np.int32), return_counts=True)
-                stable_y = int(vals[np.argmax(counts)])
-                stable_count = int(np.max(counts))
-                if stable_count >= self._ui.stable_min_count:
-                    if self._current_y is None:
-                        self._current_y = stable_y
-                        start_time = (
-                            self._transition_start
-                            if self._transition_target == stable_y
-                            else None
-                        )
-                        if start_time is not None:
-                            self._backfill_buffer(start_time, stable_y)
-                    elif stable_y != self._current_y:
-                        if self._candidate_y == stable_y:
-                            self._candidate_count += 1
-                        else:
-                            self._candidate_y = stable_y
-                            self._candidate_count = 1
-                        if self._candidate_count >= self._ui.switch_confirm:
-                            self._current_y = stable_y
-                            self._candidate_y = None
-                            self._candidate_count = 0
-                            start_time = (
-                                self._transition_start
-                                if self._transition_target == stable_y
-                                else None
-                            )
-                            if start_time is not None:
-                                self._backfill_buffer(start_time, stable_y)
-                            self._transition_start = None
-                            self._transition_target = None
+    def _consume_audio(self) -> None:
+        blocks = self._audio.drain()
+        if not blocks:
+            return
+        for seq, frame in blocks:
+            if seq != self._last_sequence + 1:
+                if self._calibrating:
+                    self._stop_listening()
+                    self._set_status("Input interrupted. Previous base C kept.", "error")
+                    return
+                self._engine.reset()
+                self._stop_recording(cancel=True)
+                self._elapsed += max(0, seq - self._last_sequence - 1) * frame.size / self._audio.sample_rate
+            self._recovery_count = 0
+            self._last_sequence = seq
+            self._elapsed += frame.size / self._audio.sample_rate
+            events = self._engine.process_frame(frame, self._elapsed)
+            for point in events:
+                if point["type"] in ("calibration_done", "error"):
+                    self._stop_listening()
+                    if point["type"] == "calibration_done":
+                        base = float(point["doHz"])
+                        self._apply_do_hz(base)
+                        self._update_preset_radios(base)
+                        self._set_status("Calibration complete", "ready")
                     else:
-                        self._candidate_y = None
-                        self._candidate_count = 0
-            output_y = float(self._current_y) if self._current_y is not None else None
-        else:
-            self._y_history.clear()
-            self._current_y = None
-            self._candidate_y = None
-            self._candidate_count = 0
-            output_y = None
+                        self._set_status(str(point["message"]), "error")
+                    return
+                if self._calibrating:
+                    continue
+                self._times.append(self._elapsed)
+                self._ys.append(float("nan") if point["y"] is None else float(point["y"]))
+                self._cent_ys.append(float("nan") if point["centY"] is None else float(point["centY"]))
+            if self._recording:
+                remaining = self._audio.sample_rate * 10 - self._recording_samples
+                chunk = frame[:remaining]
+                self._recording_frames.append(chunk)
+                self._recording_samples += chunk.size
+                if chunk.size == remaining:
+                    self._stop_recording()
 
-        # Buffer output for delayed display and explicit silence gaps.
-        if output_y is None:
-            if not self._last_output_nan:
-                self._buffer.append((t, float("nan")))
-                self._last_output_nan = True
-        else:
-            self._buffer.append((t, output_y))
-            self._last_output_nan = False
-
-        if self.chk_cent_curve.isChecked():
-            cent_output: float | None = cent_y
-            if cent_output is None and self._last_cent_time is not None:
-                if (t - self._last_cent_time) <= self._ui.silence_timeout:
-                    cent_output = self._last_cent_value
-            if cent_output is None:
-                if not self._cent_last_output_nan:
-                    self._cent_buffer.append((t, float("nan")))
-                    self._cent_last_output_nan = True
-            else:
-                self._cent_buffer.append((t, float(cent_output)))
-                self._cent_last_output_nan = False
-
-        # release buffered points with a small delay for extra smoothness
-        release_before = t - self._ui.delay_seconds
-        while self._buffer and self._buffer[0][0] <= release_before:
-            bt, by = self._buffer.popleft()
-            self._times.append(bt)
-            self._ys.append(by)
-        while self._cent_buffer and self._cent_buffer[0][0] <= release_before:
-            ct, cy = self._cent_buffer.popleft()
-            self._cent_times.append(ct)
-            self._cent_ys.append(cy)
-
+        if self._calibrating:
+            return
+        t = self._elapsed
         # keep only last window
         min_t = t - self._ui.window_seconds
         while self._times and self._times[0] < min_t:
             self._times.pop(0)
             self._ys.pop(0)
-        while self._cent_times and self._cent_times[0] < min_t:
-            self._cent_times.pop(0)
             self._cent_ys.pop(0)
 
         if self._times:
@@ -1619,22 +1164,19 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self._curve.setData([], [])
             self._scatter.setData([], [])
-        if self._cent_curve.isVisible() and self._cent_times:
-            cx = np.array(self._cent_times, dtype=np.float32) - t
+        if self._cent_curve.isVisible() and self._times:
+            cx = np.array(self._times, dtype=np.float32) - t
             cy = np.array(self._cent_ys, dtype=np.float32)
             self._cent_curve.setData(cx, cy)
         elif self._cent_curve.isVisible():
             self._cent_curve.setData([], [])
 
     def eventFilter(self, obj, event) -> bool:  # type: ignore[override]
-        if event.type() == QtCore.QEvent.Type.ApplicationDeactivate:
+        # The filter sees all child and popup events. Never probe hardware here.
+        if obj is self and event.type() == QtCore.QEvent.Type.WindowDeactivate:
             self._release_all_notes()
-        elif event.type() == QtCore.QEvent.Type.ApplicationActivate:
-            self._prime_audio_input()
-        elif event.type() == QtCore.QEvent.Type.WindowDeactivate:
-            self._release_all_notes()
-        elif event.type() == QtCore.QEvent.Type.WindowActivate:
-            self._prime_audio_input()
+        elif obj is self and event.type() == QtCore.QEvent.Type.WindowActivate:
+            self._next_check = 0.0
         if event.type() == QtCore.QEvent.Type.KeyPress:
             if self._handle_key_press(event):
                 return True
@@ -1654,7 +1196,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().keyReleaseEvent(event)
 
     def _handle_key_press(self, event) -> bool:
-        if event.isAutoRepeat() or self._quantizer is None:
+        if event.isAutoRepeat() or self._output_busy():
             return False
         focus = QtWidgets.QApplication.focusWidget()
         if isinstance(focus, (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox)):
@@ -1668,7 +1210,11 @@ class MainWindow(QtWidgets.QMainWindow):
         freq = self._quantizer.degree_hz(degree, octave=octave)
         if freq is None:
             return False
-        self._synth.start()
+        try:
+            self._synth.start()
+        except Exception as exc:
+            self._set_status(f"Audio unavailable: {exc}", "error")
+            return True
         note_key = f"{degree}:{octave}"
         self._held_keys[key_id] = note_key
         self._synth.note_on(note_key, freq)
@@ -1731,12 +1277,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._synth.note_off(note_key)
         self._held_keys.clear()
 
-
     def _control_modifier_active(self, event) -> bool:
         modifiers = event.modifiers()
-        if (
-            modifiers & QtCore.Qt.KeyboardModifier.ControlModifier
-            and not (modifiers & QtCore.Qt.KeyboardModifier.MetaModifier)
+        if modifiers & QtCore.Qt.KeyboardModifier.ControlModifier and not (
+            modifiers & QtCore.Qt.KeyboardModifier.MetaModifier
         ):
             return True
         if sys.platform == "darwin":

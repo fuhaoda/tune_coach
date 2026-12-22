@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import argparse
+import asyncio
+import os
+from contextlib import asynccontextmanager
 import io
 import json
 import shutil
 import subprocess
-import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -14,10 +18,12 @@ import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import ValidationError
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from tune_coach import __version__
-from tune_coach.voice_shift import pitch_shift_formant
-from tune_coach.web.realtime_engine import compute_degree_shift_ratio, parse_tuning
+from tune_coach.voice_shift import pitch_shift_formant, warm_up
+from tune_coach.jianpu import TuningSystem
+from tune_coach.realtime import compute_degree_shift_ratio
 from tune_coach.web.schemas import (
     CalibrateCancelMessage,
     CalibrateStartMessage,
@@ -28,9 +34,68 @@ from tune_coach.web.schemas import (
 from tune_coach.web.session import SessionManager
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
-WEB_DIST_DIR = ROOT_DIR / "webapp" / "dist"
+WEB_DIST_DIR = Path(os.environ.get("TUNE_COACH_WEB_DIST", ROOT_DIR / "webapp" / "dist"))
 
-app = FastAPI(title="Tune Coach Web", version=__version__)
+MAX_AUDIO_BYTES = 5 * 1024 * 1024
+MAX_REQUEST_BYTES = MAX_AUDIO_BYTES + 64 * 1024
+MAX_SECONDS = 10
+
+
+class UploadLimits:
+    """Bound both chunked and fixed length uploads before multipart parsing."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.slots = threading.BoundedSemaphore(2)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        if not self.slots.acquire(blocking=False):
+            await Response("Server busy", status_code=503)(scope, receive, send)
+            return
+        try:
+            body = bytearray()
+            while True:
+                try:
+                    message = await asyncio.wait_for(receive(), timeout=15)
+                except asyncio.TimeoutError:
+                    await Response("Upload timed out", status_code=408)(scope, receive, send)
+                    return
+                if message["type"] == "http.disconnect":
+                    return
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+                    await Response("Upload too large", status_code=413)(scope, receive, send)
+                    return
+                body.extend(chunk)
+                if not message.get("more_body", False):
+                    break
+
+            async def replay():
+                nonlocal body
+                if body is None:
+                    return await receive()
+                payload, body = bytes(body), None
+                return {"type": "http.request", "body": payload}
+
+            await self.app(scope, replay, send)
+        finally:
+            self.slots.release()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(asyncio.to_thread(warm_up))
+    try:
+        yield
+    finally:
+        await task
+
+
+app = FastAPI(title="Tune Coach Web", version=__version__, lifespan=lifespan)
+app.add_middleware(UploadLimits)
 sessions = SessionManager()
 
 
@@ -45,42 +110,38 @@ async def health() -> dict[str, object]:
 
 
 @app.post("/api/voice/shift")
-async def shift_voice(
+def shift_voice(
     audio: UploadFile = File(...),
-    steps: int = Form(0),
+    steps: int = Form(0, ge=-5, le=5),
     do_hz: float = Form(130.8),
-    tuning: str = Form("Just Intonation"),
-    key_semitone: int = Form(0),
+    tuning: TuningSystem = Form(TuningSystem.JUST_INTONATION),
+    key_semitone: int = Form(0, ge=0, le=11),
 ) -> Response:
-    if steps < -5 or steps > 5:
-        raise HTTPException(status_code=422, detail="steps must be in range [-5, 5]")
-
-    payload = await audio.read()
+    # A synchronous FastAPI route runs decoding, DSP and encoding off the
+    # WebSocket event loop. Admission is bounded by UploadLimits above.
+    if not 50 <= do_hz <= 800:
+        raise HTTPException(status_code=422, detail="Base C must be 50–800 Hz")
+    payload = audio.file.read(MAX_AUDIO_BYTES + 1)
+    if len(payload) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio file too large")
     if not payload:
         raise HTTPException(status_code=400, detail="Audio file is empty")
-
     try:
-        waveform, sample_rate = _decode_audio(payload, filename=audio.filename or "")
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail=f"Unable to decode audio: {exc}") from exc
-
-    tuning_enum = parse_tuning(tuning)
+        waveform, sample_rate = _decode_audio(payload)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid or unsupported audio") from exc
     ratio = compute_degree_shift_ratio(
         waveform,
         sample_rate,
         steps,
         do_hz=do_hz,
-        tuning=tuning_enum,
+        tuning=tuning,
         key_semitone=key_semitone,
     )
-
-    try:
-        shifted = pitch_shift_formant(waveform, sample_rate, ratio)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Shift failed: {exc}") from exc
-
-    wav_bytes = _encode_wav(shifted, sample_rate)
-    return Response(content=wav_bytes, media_type="audio/wav")
+    if not 0.5 <= ratio <= 2.0:
+        raise HTTPException(status_code=422, detail="Shift exceeds one octave")
+    shifted = pitch_shift_formant(waveform, sample_rate, ratio)
+    return Response(content=_encode_wav(shifted, sample_rate), media_type="audio/wav")
 
 
 @app.websocket("/ws/realtime")
@@ -111,31 +172,27 @@ async def realtime_ws(websocket: WebSocket) -> None:
 
 @app.get("/", include_in_schema=False)
 async def serve_root() -> Response:
-    index_path = WEB_DIST_DIR / "index.html"
-    if index_path.exists():
-        return FileResponse(index_path)
-    return HTMLResponse(
-        "<h3>Tune Coach Web backend is running.</h3>"
-        "<p>Build frontend with <code>npm install && npm run build</code> in <code>webapp/</code>.</p>"
-    )
+    if not WEB_DIST_DIR.is_dir():
+        return HTMLResponse("<h3>Tune Coach Web</h3><p>Run ./start_web.sh to build the frontend.</p>")
+    return _static_file("index.html")
+
+
+def _static_file(name: str) -> FileResponse:
+    root = WEB_DIST_DIR.resolve()
+    try:
+        target = (root / name).resolve()
+        if not Path(name).is_absolute() and target.is_relative_to(root) and target.is_file():
+            return FileResponse(target)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise HTTPException(status_code=404, detail="Not found")
 
 
 @app.get("/{full_path:path}", include_in_schema=False)
-async def serve_spa(full_path: str) -> Response:
-    if full_path.startswith("api/") or full_path.startswith("ws/"):
+def serve_spa(full_path: str) -> Response:
+    if full_path.startswith(("api/", "ws/")):
         raise HTTPException(status_code=404, detail="Not found")
-
-    if not WEB_DIST_DIR.exists():
-        raise HTTPException(status_code=404, detail="Frontend not built")
-
-    target = WEB_DIST_DIR / full_path
-    if target.exists() and target.is_file():
-        return FileResponse(target)
-
-    index_path = WEB_DIST_DIR / "index.html"
-    if index_path.exists():
-        return FileResponse(index_path)
-    raise HTTPException(status_code=404, detail="Frontend not built")
+    return _static_file(full_path)
 
 
 def _handle_text_message(session, text: str) -> list[dict[str, object]]:
@@ -190,41 +247,60 @@ def _handle_text_message(session, text: str) -> list[dict[str, object]]:
     return [{"type": "error", "code": "unknown_message", "message": f"Unknown type: {msg_type}"}]
 
 
-def _decode_audio(payload: bytes, *, filename: str) -> tuple[np.ndarray, int]:
+def _decode_audio(payload: bytes) -> tuple[np.ndarray, int]:
     try:
-        return _decode_with_soundfile(payload)
-    except Exception:  # noqa: BLE001
+        source = sf.SoundFile(io.BytesIO(payload))
+    except sf.LibsndfileError:
         if not shutil.which("ffmpeg"):
             raise
-        suffix = Path(filename).suffix or ".bin"
-        with tempfile.TemporaryDirectory(prefix="tune-coach-") as tmp_dir:
-            input_path = Path(tmp_dir) / f"input{suffix}"
-            output_path = Path(tmp_dir) / "decoded.wav"
-            input_path.write_bytes(payload)
-            cmd = [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(input_path),
-                "-ac",
-                "1",
-                str(output_path),
-            ]
-            subprocess.run(cmd, check=True, capture_output=True)
-            return _decode_with_soundfile(output_path.read_bytes())
-
-
-def _decode_with_soundfile(payload: bytes) -> tuple[np.ndarray, int]:
-    data, sample_rate = sf.read(io.BytesIO(payload), dtype="float32", always_2d=False)
-    audio = np.asarray(data, dtype=np.float32)
-    if audio.ndim == 2:
-        audio = np.mean(audio, axis=1, dtype=np.float32)
-    if audio.size == 0:
-        raise ValueError("decoded audio is empty")
-    return audio, int(sample_rate)
+        # Decode a bounded prefix from stdin only. No filenames or external
+        # protocols from an upload are needed for microphone recordings.
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "pipe",
+            "-format_whitelist",
+            "aac,mp3,mov,matroska,webm,ogg,flac,wav",
+            "-threads",
+            "1",
+            "-i",
+            "pipe:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-t",
+            str(MAX_SECONDS + 0.1),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ]
+        result = subprocess.run(
+            cmd,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=12,
+        )
+        audio = np.frombuffer(result.stdout, dtype="<f4")
+        sample_rate = 48000
+    else:
+        with source:
+            sample_rate = int(source.samplerate)
+            if not 8000 <= sample_rate <= 192000 or not 1 <= source.channels <= 2:
+                raise HTTPException(status_code=422, detail="Unsupported channel count or sample rate")
+            data = source.read(MAX_SECONDS * sample_rate + 1, dtype="float32", always_2d=True)
+            audio = data.mean(axis=1)
+    if audio.size > MAX_SECONDS * sample_rate:
+        raise HTTPException(status_code=413, detail="Recording exceeds ten seconds")
+    if not audio.size or not np.all(np.isfinite(audio)) or np.max(np.abs(audio)) > 16:
+        raise ValueError("Invalid audio samples")
+    return audio, sample_rate
 
 
 def _encode_wav(waveform: np.ndarray, sample_rate: int) -> bytes:
@@ -235,10 +311,31 @@ def _encode_wav(waveform: np.ndarray, sample_rate: int) -> bytes:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run Tune Coach locally")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--open", action="store_true", help="Open the local site in a browser")
+    args = parser.parse_args()
+    if args.open:
+        import webbrowser
+        import urllib.request
+
+        def open_when_ready():
+            url = f"http://127.0.0.1:{args.port}"
+            for _ in range(50):
+                try:
+                    with urllib.request.urlopen(url + "/api/health", timeout=0.5):
+                        webbrowser.open(url)
+                    return
+                except OSError:
+                    time.sleep(0.2)
+
+        threading.Thread(target=open_when_ready, daemon=True).start()
     uvicorn.run(
-        "tune_coach.web.server:app",
-        host="0.0.0.0",
-        port=8000,
+        app,
+        host=args.host,
+        ws_max_size=65536,
+        port=args.port,
         reload=False,
     )
 

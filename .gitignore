@@ -8,3 +8,8 @@ dist/
 build/
 *.egg-info/
 webapp/node_modules/
+
+output/playwright/
+.playwright-cli/
+.ruff_cache/
+deploy/caddy-local-root.crt

@@ -6,14 +6,14 @@ import uuid
 import numpy as np
 
 from tune_coach.jianpu import TuningSystem
-from tune_coach.web.realtime_engine import RealtimeEngine, parse_tuning
+from tune_coach.realtime import RealtimeEngine, parse_tuning
 
 
 class RealtimeSession:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self.engine = RealtimeEngine()
-        self._input_sample_rate = self.engine.sample_rate
+        self._samples = 0
         self._processing_buffer = np.zeros(0, dtype=np.float32)
         self._clock = 0.0
         self._block_size = 1024
@@ -26,12 +26,17 @@ class RealtimeSession:
         key_semitone: int,
         do_hz: float,
     ) -> None:
-        self._input_sample_rate = int(sample_rate)
-        self.engine.set_config(
+        self._clock = 0.0
+        self._samples = 0
+        self._processing_buffer = np.zeros(0, dtype=np.float32)
+        self.engine = RealtimeEngine(
+            sample_rate=int(sample_rate),
             do_hz=float(do_hz),
             tuning=parse_tuning(tuning),
             key_semitone=int(key_semitone),
         )
+
+        self._block_size = self.engine.pitch.hop_size
 
     def set_config(
         self,
@@ -55,14 +60,11 @@ class RealtimeSession:
         if not payload:
             return []
 
-        frame = np.frombuffer(payload, dtype=np.float32)
-        if frame.size == 0:
-            return []
-
-        if self._input_sample_rate != self.engine.sample_rate:
-            frame = self._resample_chunk(frame, self._input_sample_rate, self.engine.sample_rate)
-            if frame.size == 0:
-                return []
+        if len(payload) % 4 or len(payload) > 4 * 16384:
+            return [{"type": "error", "code": "invalid_audio", "message": "Invalid audio block"}]
+        frame = np.frombuffer(payload, dtype="<f4")
+        if not np.isfinite(frame).all() or np.max(np.abs(frame)) > 16:
+            return [{"type": "error", "code": "invalid_audio", "message": "Invalid samples"}]
 
         self._processing_buffer = np.concatenate((self._processing_buffer, frame))
         events: list[dict[str, object]] = []
@@ -70,24 +72,11 @@ class RealtimeSession:
         while self._processing_buffer.size >= self._block_size:
             block = self._processing_buffer[: self._block_size]
             self._processing_buffer = self._processing_buffer[self._block_size :]
-            self._clock += self._block_size / float(self.engine.sample_rate)
+            self._samples += self._block_size
+            self._clock = self._samples / self.engine.sample_rate
             events.extend(self.engine.process_frame(block, self._clock))
 
         return events
-
-    def _resample_chunk(self, frame: np.ndarray, in_sr: int, out_sr: int) -> np.ndarray:
-        if frame.size == 0 or in_sr <= 0 or out_sr <= 0:
-            return np.zeros(0, dtype=np.float32)
-        if in_sr == out_sr:
-            return frame
-
-        n_out = int(round(frame.size * (float(out_sr) / float(in_sr))))
-        if n_out <= 0:
-            return np.zeros(0, dtype=np.float32)
-
-        x = np.linspace(0.0, 1.0, num=frame.size, endpoint=False)
-        xi = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
-        return np.interp(xi, x, frame).astype(np.float32)
 
 
 class SessionManager:

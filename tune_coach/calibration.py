@@ -1,60 +1,8 @@
+"""Robust frequency selection, shared by live desktop and browser sessions."""
+
 from __future__ import annotations
 
-import time
-
 import numpy as np
-
-from tune_coach.audio import AudioInput
-from tune_coach.pitch import PitchTracker
-
-
-class CalibrationError(RuntimeError):
-    pass
-
-
-def calibrate_do_from_stream(
-    audio: AudioInput,
-    pitch: PitchTracker,
-    seconds: float = 4.0,
-    window_min: float = 0.5,
-    window_max: float = 1.5,
-    target_window: float = 1.0,
-) -> float:
-    was_running = audio.is_running
-    if not was_running:
-        audio.start()
-    start = time.monotonic()
-    records: list[tuple[float, float, float | None]] = []
-
-    try:
-        while True:
-            now = time.monotonic()
-            if now - start >= seconds:
-                break
-            frame = audio.read_latest()
-            if frame is None:
-                time.sleep(0.005)
-                continue
-            rms = float(np.sqrt(np.mean(np.square(frame))))
-            hz = pitch.process(frame)
-            records.append((now - start, rms, hz))
-            time.sleep(0.005)
-    finally:
-        if not was_running:
-            audio.stop()
-
-    do_hz = _pick_do_hz(
-        records,
-        rms_min=max(pitch.silence_rms * 1.4, 0.02),
-        window_min=float(window_min),
-        window_max=float(window_max),
-        target_window=float(target_window),
-    )
-    if do_hz is None:
-        raise CalibrationError("Calibration failed")
-    if not (50.0 <= do_hz <= 800.0):
-        raise CalibrationError("Do out of expected range; try again closer to mic.")
-    return do_hz
 
 
 def _pick_do_hz(

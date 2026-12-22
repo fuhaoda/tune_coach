@@ -51,14 +51,22 @@ class JianpuAxis:
 class JianpuQuantizer:
     do_hz: float
     octave_gap: int = 0
-    tuning: TuningSystem = TuningSystem.EQUAL_TEMPERAMENT
+    tuning: TuningSystem = TuningSystem.JUST_INTONATION
     key_semitone: int = 0
+
+    @property
+    def root_hz(self) -> float:
+        return self.do_hz * (2.0 ** (self.key_semitone / 12.0))
+
+    def calibrated_base(self, sung_root: float) -> float:
+        """Store C even when the singer was asked for the current key's tonic."""
+        return sung_root / (2.0 ** (self.key_semitone / 12.0))
 
     def degree_hz(self, degree: int, octave: int = 0) -> float | None:
         if degree < 1 or degree > 7 or self.do_hz <= 0:
             return None
         degree_index = degree - 1
-        root_hz = float(self.do_hz * (2.0 ** (self.key_semitone / 12.0)))
+        root_hz = self.root_hz
         if self.tuning == TuningSystem.JUST_INTONATION:
             ratio = _JUST_INTONATION_RATIOS[degree_index]
             return float(root_hz * ratio * (2.0**octave))
@@ -66,57 +74,33 @@ class JianpuQuantizer:
         return float(root_hz * (2.0 ** (semitone / 12.0)))
 
     def quantize_to_y(self, hz: float) -> int | None:
-        if hz <= 0 or self.do_hz <= 0:
+        nearest = self.nearest_degree(hz)
+        if nearest is None:
             return None
-        root_hz = float(self.do_hz * (2.0 ** (self.key_semitone / 12.0)))
-        best = None
-        best_err = 10**9
-        for octave in (-1, 0, 1):
-            for degree_index, semitone in enumerate(_MAJOR_SCALE_SEMITONES):
-                if self.tuning == TuningSystem.JUST_INTONATION:
-                    target = root_hz * _JUST_INTONATION_RATIOS[degree_index] * (2.0**octave)
-                else:
-                    target = root_hz * (2.0 ** ((semitone + 12 * octave) / 12.0))
-                if target <= 0:
-                    continue
-                err = abs(math.log2(hz / target))
-                if err < best_err:
-                    best_err = err
-                    best = (octave, degree_index)
-
-        if best is None:
+        degree, octave = nearest
+        if not -1 <= octave <= 1:
             return None
-        octave, degree_index = best
-        if octave < -1 or octave > 1:
-            return None
-        octave_gap = int(max(0, self.octave_gap))
-        y = (octave + 1) * (7 + octave_gap) + degree_index  # -1->0, 0->1, 1->2
-        max_y = (7 * 3 - 1) + (octave_gap * 2)
-        if y < 0 or y > max_y:
-            return None
-        return int(y)
+        return (octave + 1) * (7 + max(0, self.octave_gap)) + degree - 1
 
     def nearest_degree(self, hz: float) -> tuple[int, int] | None:
-        if hz <= 0 or self.do_hz <= 0:
+        if hz <= 0 or not math.isfinite(hz) or self.do_hz <= 0:
             return None
-        root_hz = float(self.do_hz * (2.0 ** (self.key_semitone / 12.0)))
-        semitone = 12.0 * math.log2(hz / root_hz)
-        best = None
-        best_err = 10**9
-        for octave in range(-3, 4):
-            base = octave * 12
-            for degree_index, s in enumerate(_MAJOR_SCALE_SEMITONES):
-                candidate = base + s
-                err = abs(semitone - candidate)
-                if err < best_err:
-                    best_err = err
-                    best = (degree_index + 1, octave)
-        return best
+        cents = 1200.0 * math.log2(hz / self.root_hz)
+        octave, position = divmod(cents, 1200.0)
+        scale = (
+            _JUST_INTONATION_CENTS
+            if self.tuning == TuningSystem.JUST_INTONATION
+            else _EQUAL_TEMPERAMENT_CENTS
+        )
+        # Include the next tonic so the B/C boundary is symmetric.
+        candidates = [*scale, 1200.0]
+        i = min(range(8), key=lambda n: abs(position - candidates[n]))
+        return i % 7 + 1, int(octave) + i // 7
 
     def continuous_y(self, hz: float) -> float | None:
-        if hz <= 0 or self.do_hz <= 0:
+        if hz <= 0 or not math.isfinite(hz) or self.do_hz <= 0:
             return None
-        root_hz = float(self.do_hz * (2.0 ** (self.key_semitone / 12.0)))
+        root_hz = self.root_hz
         cents_total = 1200.0 * math.log2(hz / root_hz)
         octave = math.floor(cents_total / 1200.0)
         if octave < -1 or octave > 1:
@@ -144,4 +128,4 @@ class JianpuQuantizer:
         max_y = (7 * 3 - 1) + (octave_gap * 2)
         if y < 0:
             return None
-        return float(min(max_y, y))
+        return float(y) if y <= max_y else None

@@ -425,3 +425,5 @@ input {
     grid-template-rows: repeat(3, minmax(56px, 1fr));
   }
 }
+
+.btn.record, .digit, .modifier { touch-action: none; user-select: none; }

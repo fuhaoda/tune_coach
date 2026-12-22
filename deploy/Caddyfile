@@ -2,6 +2,10 @@
   tls internal
   encode zstd gzip
 
+  request_body {
+    max_size 6MB
+  }
+
   @api path /api/*
   reverse_proxy @api app:8000
 
