@@ -15,6 +15,27 @@ describe('pitch chart helpers', () => {
     expect(mapPitchYToDisplay(20)).toBeCloseTo(20)
   })
 
+  it('rescales the pitch rows when a saved or paused chart changes size', () => {
+    const { getByLabelText } = render(
+      <PitchChart points={[]} showCentCurve={false} nowSec={5} showTimeAxis={false} />
+    )
+    const canvas = getByLabelText('Pitch chart') as HTMLCanvasElement
+    const ctx = canvas.getContext('2d')!
+    const labels = vi.spyOn(ctx, 'fillText')
+    vi.spyOn(canvas, 'getContext').mockImplementation(() => ctx)
+    vi.spyOn(canvas, 'clientWidth', 'get').mockReturnValue(720)
+    const height = vi.spyOn(canvas, 'clientHeight', 'get')
+    for (const pixels of [648, 460]) {
+      height.mockReturnValue(pixels)
+      labels.mockClear()
+      fireEvent.resize(window)
+      expect(canvas.height).toBe(pixels * window.devicePixelRatio)
+      expect(labels).toHaveBeenCalledTimes(21)
+      const gap = labels.mock.calls[0][2] - labels.mock.calls[1][2]
+      expect(gap).toBeCloseTo(pixels === 648 ? 29.9 : 21.0, 1)
+    }
+  })
+
   it('toggles pause when chart is clicked', () => {
     const onTogglePause = vi.fn()
     const { getByLabelText } = render(

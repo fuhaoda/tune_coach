@@ -29,7 +29,8 @@ body {
 }
 
 .app-shell {
-  max-width: 1240px;
+  max-width: clamp(1240px, 80vw, 1920px);
+  grid-template-columns: minmax(0, 1fr);
   margin: 0 auto;
   padding: 14px;
   display: grid;
@@ -66,12 +67,14 @@ body {
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 8px;
-  height: clamp(400px, calc((100dvh - 260px) * 0.65), 640px);
-  min-height: 0;
+  height: 80vh;
+  height: 80dvh;
+  min-height: 460px;
   box-shadow: 0 8px 24px rgba(19, 31, 27, 0.08);
 }
 
 .pitch-chart {
+  display: block;
   width: 100%;
   min-height: 0;
   height: 100%;
@@ -133,8 +136,10 @@ body {
 }
 
 .memory-panel .pitch-chart {
-  min-height: 140px;
-  height: clamp(150px, calc((100dvh - 260px) * 0.27), 260px);
+  height: 60vh;
+  height: 60dvh;
+  min-height: 400px;
+  cursor: default;
 }
 
 .status {
@@ -367,16 +372,6 @@ input {
     grid-template-columns: 1fr;
   }
 
-  .chart-section {
-    height: clamp(390px, 52dvh, 580px);
-    min-height: 0;
-  }
-
-  .pitch-chart {
-    min-height: 0;
-    height: 100%;
-  }
-
   .status-meta {
     width: 100%;
     margin-left: 0;
@@ -444,7 +439,6 @@ input {
 
 @media (max-width: 680px) {
   .on-device {
-    grid-template-columns: minmax(0, 1fr);
     padding: 8px;
     gap: 8px;
   }
@@ -475,6 +469,5 @@ input {
   .on-device .status-meta { justify-content: space-between; gap: 6px 2px; }
   .on-device .status-meta label { width: 49%; }
   .on-device .meta-pill { font-size: .75rem; padding: 4px; }
-  .on-device .chart-section { height: clamp(340px, 100dvh - 448px, 490px); }
   .on-device .memory-panel-header { flex-wrap: wrap; }
 }

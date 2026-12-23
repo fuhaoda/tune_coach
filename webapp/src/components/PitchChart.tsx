@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 type Point = {
   t: number
@@ -46,6 +46,29 @@ function PitchChart({
 }: Props): JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
 
+  const [size, setSize] = useState({ width: 0, height: 0, dpr: 1 })
+
+  // Paused and saved charts also need to redraw when the window changes.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const measure = () => {
+      const width = canvas.clientWidth
+      const height = canvas.clientHeight
+      const dpr = window.devicePixelRatio || 1
+      setSize(old => old.width === width && old.height === height && old.dpr === dpr
+        ? old : { width, height, dpr })
+    }
+    measure()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    observer?.observe(canvas)
+    window.addEventListener('resize', measure)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [])
+
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) {
@@ -56,10 +79,8 @@ function PitchChart({
       return
     }
 
-    const rect = canvas.getBoundingClientRect()
-    const dpr = window.devicePixelRatio || 1
-    const width = Math.max(320, Math.floor(rect.width))
-    const height = Math.max(220, Math.floor(rect.height))
+    const { width, height, dpr } = size
+    if (!width || !height) return
     if (canvas.width !== Math.floor(width * dpr)) canvas.width = Math.floor(width * dpr)
     if (canvas.height !== Math.floor(height * dpr)) canvas.height = Math.floor(height * dpr)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -85,7 +106,7 @@ function PitchChart({
       ctx.arc(x, yToPx(mapPitchYToDisplay(last.y), height, plotArea.bottomPadding), 3.5, 0, 2 * Math.PI)
       ctx.fill()
     }
-  }, [points, showCentCurve, nowSec, windowSeconds, showTimeAxis])
+  }, [points, showCentCurve, nowSec, windowSeconds, showTimeAxis, size])
 
   return (
     <canvas
@@ -111,12 +132,12 @@ function drawGrid(
   const plotWidth = plotRight - plotLeft
   const bottomPadding = showTimeAxis ? BOTTOM_PADDING : 6
   const plotBottom = height - bottomPadding - 6
-  const verticalGrid = showTimeAxis ? 'rgba(0, 0, 0, 0.14)' : 'rgba(0, 0, 0, 0.66)'
-  const horizontalGrid = showTimeAxis ? 'rgba(0, 0, 0, 0.1)' : 'rgba(0, 0, 0, 0.34)'
+  const verticalGrid = showTimeAxis ? 'rgba(0, 0, 0, 0.14)' : 'rgba(0, 0, 0, 0.3)'
+  const horizontalGrid = showTimeAxis ? 'rgba(0, 0, 0, 0.1)' : 'rgba(0, 0, 0, 0.22)'
   const referenceGrid = showTimeAxis ? 'rgba(205, 93, 58, 0.58)' : 'rgba(205, 93, 58, 0.76)'
 
   ctx.strokeStyle = verticalGrid
-  ctx.lineWidth = showTimeAxis ? 1 : 1.8
+  ctx.lineWidth = showTimeAxis ? 1 : 1.2
   for (let second = 0; second <= windowSeconds; second += 1) {
     const rawX = plotLeft + (second / windowSeconds) * plotWidth
     const x = showTimeAxis ? rawX : Math.round(rawX) + 0.5
@@ -158,27 +179,24 @@ function drawGrid(
     drawTimeAxis(ctx, plotLeft, plotRight, plotBottom, windowSeconds)
   }
 
-  const axisFontSize = height < 420 ? 10 : 12
-  ctx.fillStyle = '#444'
-  ctx.font = `${axisFontSize}px "Avenir Next", "Segoe UI", sans-serif`
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
   const slotHeight = Math.abs(
     yToPx(mapPitchYToDisplay(1), height, bottomPadding) -
       yToPx(mapPitchYToDisplay(0), height, bottomPadding)
   )
+  const axisFontSize = Math.max(11, Math.min(17, Math.round(slotHeight * 0.54)))
+  const dotOffset = Math.min(slotHeight * 0.41, axisFontSize * 0.5 + 3)
+  ctx.fillStyle = '#343e3c'
+  ctx.font = `600 ${axisFontSize}px "Avenir Next", "Segoe UI", sans-serif`
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'alphabetic'
+  const digitHeight = ctx.measureText('7').actualBoundingBoxAscent || axisFontSize * 0.72
   const labelX = plotRight + (width - plotRight) / 2
   for (let octave = 0; octave < 3; octave += 1) {
     for (let degree = 1; degree <= 7; degree += 1) {
       const rawY = octave * DEGREES_PER_OCTAVE + (degree - 1)
       const py = yToPx(mapPitchYToDisplay(rawY), height, bottomPadding)
       const label = String(degree)
-      ctx.fillText(label, labelX, py)
-      const metrics = ctx.measureText(label)
-      const ascent = metrics.actualBoundingBoxAscent || axisFontSize * 0.7
-      const descent = metrics.actualBoundingBoxDescent || axisFontSize * 0.25
-      const lowDotOffset = Math.min(slotHeight * 0.34, descent + 1.85)
-      const highDotOffset = Math.min(slotHeight * 0.48, ascent + 3)
+      ctx.fillText(label, labelX, py + digitHeight / 2)
       ctx.strokeStyle = 'rgba(0, 0, 0, 0.2)'
       ctx.lineWidth = 1
       ctx.beginPath()
@@ -186,9 +204,9 @@ function drawGrid(
       ctx.lineTo(plotRight + 9, py)
       ctx.stroke()
       if (octave === 0) {
-        drawDot(ctx, labelX, py + lowDotOffset)
+        drawDot(ctx, labelX, py + dotOffset)
       } else if (octave === 2) {
-        drawDot(ctx, labelX, py - highDotOffset)
+        drawDot(ctx, labelX, py - dotOffset)
       }
     }
   }
