@@ -427,3 +427,54 @@ input {
 }
 
 .btn.record, .digit, .modifier { touch-action: none; user-select: none; }
+
+.app-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  color: var(--muted);
+  gap: 4px 16px;
+  font-size: 0.9rem;
+}
+.app-title h1 {
+  margin: 0;
+  font-size: 1.45rem;
+  color: var(--ink);
+}
+
+@media (max-width: 680px) {
+  .on-device {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 8px;
+    gap: 8px;
+  }
+  .app-title span { display: none; }
+  .on-device .top-controls,
+  .on-device .sub-controls {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+    padding: 8px;
+  }
+  .on-device .btn { padding: 8px 4px; font-size: .91rem; }
+  .on-device .top-controls > *,
+  .on-device .sub-controls > * { grid-column: span 2; }
+  .on-device .top-controls > :first-child,
+  .on-device .top-controls .field-group,
+  .on-device .sub-controls .checkbox,
+  .on-device .sub-controls .record,
+  .on-device .sub-controls .save-current { grid-column: span 3; }
+  .on-device .radios .btn { flex: 1; }
+  .on-device .top-controls label { flex-direction: column; align-items: start; gap: 2px; }
+  .on-device .field-group select,
+  .on-device .field-group input { min-width: 0; width: 100%; font-size: 1rem; }
+  .on-device .field-group { gap: 4px; }
+  .on-device .top-controls select { font-size: .9rem; }
+  .on-device .sub-controls .record,
+  .on-device .sub-controls .save-current { grid-row: 3; }
+  .on-device .status-meta { justify-content: space-between; gap: 6px 2px; }
+  .on-device .status-meta label { width: 49%; }
+  .on-device .meta-pill { font-size: .75rem; padding: 4px; }
+  .on-device .chart-section { height: clamp(340px, 100dvh - 448px, 490px); }
+  .on-device .memory-panel-header { flex-wrap: wrap; }
+}

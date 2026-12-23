@@ -7,6 +7,7 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && vite build",
+    "build:pages": "npm run typecheck && vite build --mode pages --base /tune_coach/ --outDir dist-pages",
     "preview": "vite preview",
     "test": "vitest run"
   },

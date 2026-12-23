@@ -13,3 +13,4 @@ output
 .ruff_cache
 *.egg-info
 deploy/*.crt
+webapp/dist-pages/

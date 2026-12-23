@@ -1,11 +1,15 @@
 # Tune Coach
 
-Tune Coach includes two runnable products in one repo:
+[Open Tune Coach in your browser](https://fuhaoda.github.io/tune_coach/)
 
-1. Desktop app (PySide6) for local practice.
-2. Web app (FastAPI backend + React frontend) for browser access across devices.
+Press **Start** and allow microphone access. The GitHub Pages version runs
+pitch detection, calibration, recording and playback on your device. Audio
+stays in browser memory and is cleared when you close or reload the page.
+Use **Hold to record** to capture up to ten seconds. Try headphones to keep
+the metronome and playback from feeding back into the microphone.
 
-Both are kept in this branch. Desktop behavior is not replaced by the web stack.
+This repo also supports a PySide6 desktop app and a self-hosted web app
+with a FastAPI audio backend.
 
 ## Quick start on Mac
 
@@ -41,7 +45,7 @@ To choose another local port, run `./start_web.sh --open --port 8001`.
   **Play** transposes the phrase by one fixed ratio based on its measured
   pitch. Zero plays the original. The last few shifted results are cached
   in memory. **Stop** discards an unfinished playback request.
-- The web client sends live audio to the connected Tune Coach server while
+- The self-hosted web client sends live audio to the connected Tune Coach server while
   listening. Nonzero shifts also send the recorded take to that server.
   Use a server you trust. An idle web session pauses after one minute.
 
@@ -78,6 +82,19 @@ The default shift backend is librosa. For the optional WORLD vocoder, install
 may be needed. Set `TUNE_COACH_SHIFT_BACKEND=world` before launching either app.
 The optional dependencies include a setuptools version compatible with
 pyworld 0.3.5. If WORLD cannot load, the application logs the fallback.
+
+## GitHub Pages build
+
+In `webapp/`, run `npm ci`, `npm test` and `npm run build:pages`.
+Preview locally with `npm run preview -- --outDir dist-pages --base /tune_coach/`.
+Publish the contents of `webapp/dist-pages/` and an empty `.nojekyll` file at
+the root of the `gh-pages` branch. The site is served from that branch.
+The source branch is `webapp-docker`. Its checks build both web variants.
+
+The Pages build uses Web Audio and a local pitch detector with a 48 ms
+analysis window. It shifts recordings in a worker using resampling and
+waveform-similarity overlap-add (WSOLA), so vocal timbre can differ from
+the Python version. Both versions shift the whole take by one ratio.
 
 ## Local web access
 

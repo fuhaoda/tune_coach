@@ -44,6 +44,13 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - run: npm run build:pages
+      - name: Check standalone assets and absence of server calls
+        run: |
+          grep -F '/tune_coach/assets/' dist-pages/index.html
+          if grep -E 'new WebSocket|/ws/realtime|/api/voice/shift' dist-pages/assets/*.js; then
+            exit 1
+          fi
 
   container:
     runs-on: ubuntu-latest

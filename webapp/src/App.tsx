@@ -7,6 +7,11 @@ import { degreeToFrequency, metronomeBeat, type Tuning } from './lib/audioMath'
 import { isVoiceActivity, shouldAutoPause } from './lib/idle'
 import { resolveOctave } from './lib/keypad'
 import { encodeWav } from './lib/wav'
+import { BrowserPitch } from './lib/browserPitch'
+import { localPlayback } from './lib/localPlayback'
+import micProcessor from '../public/audio-worklet-processor.js?raw'
+
+const onDevice = import.meta.env.MODE === 'pages'
 
 type PitchPoint = {
   t: number
@@ -25,7 +30,7 @@ type SavedClip = {
 
 type ClipSlot = 'best' | 'current'
 
-type ServerEvent = {
+type PitchEvent = {
   type: string
   [key: string]: unknown
 }
@@ -54,13 +59,14 @@ const KEY_OPTIONS = [
   ['1=B', 11]
 ] as const
 
+const EMPTY_POINTS: PitchPoint[] = []
 const DEFAULT_DO = 130.8
 const FEMALE_DO = 261.6
 const WINDOW_SECONDS = 24
 const IDLE_PAUSE_MS = 60_000
 const IDLE_CHECK_MS = 1_000
 const VOICE_ACTIVITY_RMS_THRESHOLD = 0.02
-const CHART_FRAME_INTERVAL_MS = 33
+const CHART_FRAME_INTERVAL_MS = onDevice ? 16 : 33
 const BRIDGE_GAP_SEC = 0.22
 
 function bridgeShortGap(points: PitchPoint[], maxGapSec: number): PitchPoint[] {
@@ -107,7 +113,7 @@ function clipSlotLabel(slot: ClipSlot): string {
 }
 
 export default function App(): JSX.Element {
-  const [status, setStatus] = useState('Ready to listen')
+  const [status, setStatus] = useState(onDevice ? 'Press Start to use your microphone' : 'Ready to listen')
   const [connected, setConnected] = useState(false)
   const [listening, setListening] = useState(false)
   const [paused, setPaused] = useState(false)
@@ -143,6 +149,7 @@ export default function App(): JSX.Element {
   const [chartNowSec, setChartNowSec] = useState(0)
   const [currentHz, setCurrentHz] = useState<number | null>(null)
 
+  const localPitch = useRef<BrowserPitch | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const mediaStreamRef = useRef<MediaStream | null>(null)
@@ -222,7 +229,7 @@ export default function App(): JSX.Element {
     })
   }, [ensureAudioContext])
 
-  const handleServerEvent = useCallback((event: ServerEvent) => {
+  const handlePitchEvent = useCallback((event: PitchEvent) => {
     if (event.type === 'status' && typeof event.message === 'string') {
       if (!['Connected.', 'Config updated.', 'Session initialized.', 'Calibration started.'].includes(event.message)) {
         setStatus(event.message)
@@ -278,7 +285,8 @@ export default function App(): JSX.Element {
     }
   }, [markUserActivity])
 
-  const closeSocket = useCallback(() => {
+  const closeSession = useCallback(() => {
+    localPitch.current = null
     if (reconnectTimer.current !== null) window.clearTimeout(reconnectTimer.current)
     reconnectTimer.current = null
     const ws = wsRef.current
@@ -289,7 +297,12 @@ export default function App(): JSX.Element {
     setCalibrating(false)
   }, [])
 
-  const connectSocket = useCallback(function connect(): Promise<void> {
+  const connectSession = useCallback(function connect(): Promise<void> {
+    if (onDevice) {
+      serverOffset.current = chartNowSecRef.current
+      localPitch.current = new BrowserPitch(sampleRateRef.current)
+      return Promise.resolve()
+    }
     const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws'
     const ws = new WebSocket(`${protocol}://${window.location.host}/ws/realtime`)
     wsRef.current = ws
@@ -327,13 +340,13 @@ export default function App(): JSX.Element {
       ws.onmessage = (message) => {
         if (wsRef.current !== ws || typeof message.data !== 'string') return
         try {
-          handleServerEvent(JSON.parse(message.data) as ServerEvent)
+          handlePitchEvent(JSON.parse(message.data) as PitchEvent)
         } catch {
           setStatus('Invalid server event')
         }
       }
     })
-  }, [handleServerEvent])
+  }, [handlePitchEvent])
 
   const stopMetronome = useCallback(() => {
     metronomeSource.current?.stop()
@@ -634,7 +647,7 @@ export default function App(): JSX.Element {
     startToken.current++
     setStarting(false)
     listeningRef.current = false
-    closeSocket()
+    closeSession()
     if (workletNodeRef.current) workletNodeRef.current.port.onmessage = null
     workletNodeRef.current?.disconnect()
     sourceNodeRef.current?.disconnect()
@@ -648,7 +661,7 @@ export default function App(): JSX.Element {
     stopShifted()
     stopSavedPlayback()
     stopAllNotes()
-  }, [closeSocket, stopAllNotes, stopRecording, stopSavedPlayback, stopShifted])
+  }, [closeSession, stopAllNotes, stopRecording, stopSavedPlayback, stopShifted])
 
   const startListening = useCallback(async (): Promise<boolean> => {
     if (listeningRef.current) return true
@@ -663,7 +676,14 @@ export default function App(): JSX.Element {
         throw new Error('Microphone needs HTTPS or localhost and a compatible browser.')
       }
       if (!workletReadyRef.current) {
-        await ctx.audioWorklet.addModule('/audio-worklet-processor.js')
+        const module = onDevice
+          ? URL.createObjectURL(new Blob([micProcessor], { type: 'text/javascript' }))
+          : '/audio-worklet-processor.js'
+        try {
+          await ctx.audioWorklet.addModule(module)
+        } finally {
+          if (onDevice) URL.revokeObjectURL(module)
+        }
         workletReadyRef.current = true
       }
       if (token !== startToken.current) return false
@@ -676,7 +696,7 @@ export default function App(): JSX.Element {
       }
       mediaStreamRef.current = stream
       sampleRateRef.current = ctx.sampleRate
-      await connectSocket()
+      await connectSession()
       if (token !== startToken.current) return false
       const source = ctx.createMediaStreamSource(stream)
       const worklet = new AudioWorkletNode(ctx, 'mic-forwarder')
@@ -695,6 +715,10 @@ export default function App(): JSX.Element {
           recordedChunksRef.current.push(chunk)
           samplesRecorded.current += chunk.length
           if (samplesRecorded.current >= limit) stopRecording()
+        }
+        if (localPitch.current) {
+          handlePitchEvent(localPitch.current.process(frame, config.current))
+          return
         }
         const ws = wsRef.current
         if (ws?.readyState === WebSocket.OPEN) {
@@ -733,7 +757,7 @@ export default function App(): JSX.Element {
     } finally {
       if (token === startToken.current) setStarting(false)
     }
-  }, [starting, ensureAudioContext, connectSocket, stopCaptureGraph, stopRecording])
+  }, [starting, ensureAudioContext, connectSession, stopCaptureGraph, stopRecording, handlePitchEvent])
 
   const pauseListening = useCallback((reason = 'Paused') => {
     stopCaptureGraph()
@@ -770,9 +794,12 @@ export default function App(): JSX.Element {
       const key = JSON.stringify([shiftSteps, doHz, tuning, keySemitone])
       let decoded = shiftCache.current.get(key)
       if (!decoded) {
-        if (!shiftSteps) {
-          decoded = ctx.createBuffer(1, clip.audio.length, clip.sampleRate)
-          decoded.getChannelData(0).set(clip.audio)
+        if (!shiftSteps || onDevice) {
+          const samples = onDevice && shiftSteps
+            ? await localPlayback(clip, { doHz, tuning, keySemitone }, shiftSteps, request.signal)
+            : clip.audio
+          decoded = ctx.createBuffer(1, samples.length, clip.sampleRate)
+          decoded.getChannelData(0).set(samples)
         } else {
           const form = new FormData()
           form.append('audio', encodeWav(clip.audio, clip.sampleRate), 'recording.wav')
@@ -816,9 +843,13 @@ export default function App(): JSX.Element {
   const calibrate = useCallback(async () => {
     try {
       if (!listeningRef.current && !(await startListening())) return
-      if (wsRef.current?.readyState !== WebSocket.OPEN) return
+      if (localPitch.current) {
+        localPitch.current.calibrate()
+      } else {
+        if (wsRef.current?.readyState !== WebSocket.OPEN) return
+        sendJson({ type: 'calibrate_start', seconds: 4.0 })
+      }
       setCalibrating(true)
-      sendJson({ type: 'calibrate_start', seconds: 4.0 })
       setStatus('Sing 1 in the selected key (4s)...')
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Calibration failed'
@@ -938,6 +969,7 @@ export default function App(): JSX.Element {
   }, [markUserActivity, playNote, primeAudioContext, stopNote])
 
   useEffect(() => {
+    localPitch.current?.reset()
     sendJson({
       type: 'set_config',
       tuning,
@@ -1088,7 +1120,7 @@ export default function App(): JSX.Element {
           </div>
         </header>
         <PitchChart
-          points={clip?.points ?? []}
+          points={clip?.points ?? EMPTY_POINTS}
           showCentCurve={true}
           nowSec={clip?.duration ?? windowSeconds}
           windowSeconds={windowSeconds}
@@ -1099,7 +1131,13 @@ export default function App(): JSX.Element {
   }
 
   return (
-    <div className="app-shell">
+    <div className={onDevice ? 'app-shell on-device' : 'app-shell'}>
+      {onDevice && (
+        <div className="app-title">
+          <h1>Tune Coach</h1>
+          <span>Sing to see your pitch. Compare your recordings below.</span>
+        </div>
+      )}
       <header className="top-controls">
         <button type="button" className="btn" disabled={starting || isRecording || calibrating} onClick={() => void calibrate()}>
           Calibrate (4s)
@@ -1202,11 +1240,11 @@ export default function App(): JSX.Element {
           onKeyDown={e => { if (!e.repeat && [' ', 'Enter'].includes(e.key)) startRecording() }}
           onKeyUp={e => { if ([' ', 'Enter'].includes(e.key)) stopRecording() }}
         >
-          Recording
+          {onDevice ? (isRecording ? 'Recording…' : 'Hold to record') : 'Recording'}
         </button>
 
         <label className="field-group compact">
-          <span>Shift</span>
+          <span title="Scale degrees">Shift</span>
           <NumberField value={shiftSteps} min={-5} max={5} onCommit={setShiftSteps} />
         </label>
 
@@ -1222,9 +1260,13 @@ export default function App(): JSX.Element {
       <section className="status-row">
         <div className="status">{status}</div>
         <div className="status-meta">
-          <span className={`meta-pill ${connected ? 'online' : 'offline'}`} title="WebSocket connection">
-            {connected ? 'WS Connected' : 'WS Offline'}
-          </span>
+          {onDevice ? (
+            <span className="meta-pill online" title="Audio stays on this device">On-device audio</span>
+          ) : (
+            <span className={`meta-pill ${connected ? 'online' : 'offline'}`} title="WebSocket connection">
+              {connected ? 'WS Connected' : 'WS Offline'}
+            </span>
+          )}
           <span className="meta-pill">{currentHz === null ? 'Hz --' : `Hz ${currentHz.toFixed(1)}`}</span>
           <span className="meta-pill">1 = {degreeToFrequency(1, 0, doHz, tuning, keySemitone).toFixed(1)} Hz</span>
           <label className="field-group compact field-key">
