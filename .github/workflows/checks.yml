@@ -44,6 +44,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - run: npm test -- --mode pages src/__tests__/controls.test.tsx
       - run: npm run build:pages
       - name: Check standalone assets and absence of server calls
         run: |

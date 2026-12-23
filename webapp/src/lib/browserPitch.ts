@@ -53,7 +53,10 @@ export class PitchDetector {
     let energy = 0
     for (let i = 0; i < block.length; i++) energy += block[i] * block[i]
     const rms = Math.sqrt(energy / block.length)
-    if (rms < 0.015) {
+    // A quiet onset or a dip between vowels shouldn't discard the previous
+    // 48 ms. Keep a continuous window but require clearer periodicity at low
+    // levels, and suppress silent frames immediately.
+    if (rms < 0.002) {
       this.reset()
       return { rms, hz: null }
     }
@@ -62,7 +65,7 @@ export class PitchDetector {
     this.buffer.set(block.subarray(block.length - n), this.buffer.length - n)
     this.filled = Math.min(this.filled + n, this.buffer.length)
     if (this.filled < this.buffer.length) return { rms, hz: null }
-    const hz = this.detect()
+    const hz = rms < 0.0075 ? null : this.detect(rms < 0.015 ? 0.85 : 0.55)
     if (hz === null) {
       this.recent = []
       return { rms, hz }
@@ -72,7 +75,7 @@ export class PitchDetector {
     return { rms, hz: median(this.recent) }
   }
 
-  private detect(): number | null {
+  private detect(minConfidence: number): number | null {
     const x = this.signal
     let mean = 0
     for (let i = 0, j = 0; i < x.length; i++) {
@@ -106,7 +109,7 @@ export class PitchDetector {
     for (let i = lo; i < r.length - 1; i++) {
       if (r[i] > r[i - 1] && r[i] >= r[i + 1]) best = Math.max(best, r[i])
     }
-    if (best < 0.55) return null
+    if (best < minConfidence) return null
     for (let i = lo; i < r.length - 1; i++) {
       if (r[i] < best * 0.94 || r[i] <= r[i - 1] || r[i] < r[i + 1]) continue
       const shift = (r[i - 1] - r[i + 1]) / (2 * (r[i - 1] - 2 * r[i] + r[i + 1]))

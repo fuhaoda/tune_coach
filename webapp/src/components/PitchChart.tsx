@@ -75,6 +75,16 @@ function PitchChart({
     if (showCentCurve) {
       drawLine(ctx, points, minT, maxT, height, plotArea, 'centY', 'rgba(219, 143, 45, 0.95)', 1.9)
     }
+    // A lone moveTo() has no visible stroke. Mark the first voiced point
+    // immediately, even on narrow screens where several hops span one pixel.
+    const last = points[points.length - 1]
+    if (showTimeAxis && last?.y != null && last.t >= minT && maxT - last.t < 0.1) {
+      const x = plotArea.plotRight - (maxT - last.t) * (plotArea.plotRight - plotArea.plotLeft) / windowSeconds
+      ctx.fillStyle = '#1b5e9a'
+      ctx.beginPath()
+      ctx.arc(x, yToPx(mapPitchYToDisplay(last.y), height, plotArea.bottomPadding), 3.5, 0, 2 * Math.PI)
+      ctx.fill()
+    }
   }, [points, showCentCurve, nowSec, windowSeconds, showTimeAxis])
 
   return (

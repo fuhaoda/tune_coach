@@ -42,6 +42,16 @@ describe('on-device live audio', () => {
     }
   })
 
+  it('detects a quiet onset and ignores a brief dip without refilling the full window', () => {
+    const detector = new PitchDetector(48000)
+    const audio = tone(48000, 130.8, 0.2).map(x => x * 0.065)
+    const frames = Array.from({ length: 12 }, (_, i) => audio.subarray(i * 512, (i + 1) * 512))
+    const readings = frames.map((frame, i) => detector.process(i === 7 ? frame.map(x => 0.6 * x) : frame))
+    expect(readings[4].hz).toBeCloseTo(130.8, 1)
+    expect(readings[8].hz).toBeCloseTo(130.8, 0)
+    expect(detector.process(new Float32Array(512)).hz).toBeNull()
+  })
+
   it('maps both tunings and excludes notes outside the chart', () => {
     expect(Math.round(pitchPosition(169, scale))).toBe(10)
     expect(Math.round(pitchPosition(169, { ...scale, tuning: 'Equal Temperament' }))).toBe(9)

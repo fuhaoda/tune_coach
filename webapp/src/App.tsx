@@ -156,7 +156,7 @@ export default function App(): JSX.Element {
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null)
   const workletNodeRef = useRef<AudioWorkletNode | null>(null)
   const muteGainRef = useRef<GainNode | null>(null)
-  const workletReadyRef = useRef(false)
+  const workletLoad = useRef<Promise<void> | null>(null)
 
   const listeningRef = useRef(false)
   const recordingRef = useRef(false)
@@ -174,6 +174,7 @@ export default function App(): JSX.Element {
   const serverOffset = useRef(0)
   const samplesRecorded = useRef(0)
   const startToken = useRef(0)
+  const warmingAllowed = useRef(true)
   const reconnectTimer = useRef<number | null>(null)
   const retryCount = useRef(0)
   const config = useRef({ tuning, keySemitone, doHz })
@@ -207,21 +208,66 @@ export default function App(): JSX.Element {
     lastActivityAtMsRef.current = performance.now()
   }, [])
 
-  const ensureAudioContext = useCallback(async (): Promise<AudioContext> => {
-    if (!audioContextRef.current) {
+  const getAudioContext = useCallback((): AudioContext => {
+    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
       const win = window as BrowserWindow
       const AudioContextCtor = win.AudioContext ?? win.webkitAudioContext
       if (!AudioContextCtor) {
         throw new Error('AudioContext is not supported')
       }
       audioContextRef.current = new AudioContextCtor()
+      workletLoad.current = null
       sampleRateRef.current = audioContextRef.current.sampleRate
-    }
-    if (audioContextRef.current.state !== 'running') {
-      await audioContextRef.current.resume()
     }
     return audioContextRef.current
   }, [])
+
+  const ensureAudioContext = useCallback(async (): Promise<AudioContext> => {
+    const ctx = getAudioContext()
+    if (ctx.state !== 'running') await ctx.resume()
+    return ctx
+  }, [getAudioContext])
+
+  const loadWorklet = useCallback((ctx: AudioContext) => {
+    if (!workletLoad.current) {
+      const url = onDevice
+        ? URL.createObjectURL(new Blob([micProcessor], { type: 'text/javascript' }))
+        : '/audio-worklet-processor.js'
+      workletLoad.current = Promise.resolve().then(() => ctx.audioWorklet.addModule(url))
+        .catch(error => {
+          if (audioContextRef.current === ctx) workletLoad.current = null
+          throw error
+        })
+        .finally(() => { if (onDevice) URL.revokeObjectURL(url) })
+    }
+    return workletLoad.current
+  }, [])
+
+  useEffect(() => {
+    if (!onDevice || !navigator.mediaDevices?.getUserMedia) return
+    let cancelled = false
+    let timer: number
+    const unused = () => !cancelled && warmingAllowed.current && !document.hidden && !audioContextRef.current
+    const warm = async () => {
+      if (!unused()) return
+      const ctx = getAudioContext()
+      if (ctx.audioWorklet) await loadWorklet(ctx)
+    }
+    const prepare = async () => {
+      if (!unused()) return
+      // Discard the list. Discovery wakes the browser's audio service
+      // without requesting a stream. On a cold Mac a synchronous context
+      // constructor can still block for ~700 ms just after discovery.
+      await navigator.mediaDevices.enumerateDevices?.()
+      if (unused()) timer = window.setTimeout(() => void warm().catch(() => {}), 800)
+    }
+    // An immediate Start takes priority over optional background work.
+    timer = window.setTimeout(() => void prepare().catch(() => {}), 120)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [getAudioContext, loadWorklet])
 
   const primeAudioContext = useCallback(() => {
     void ensureAudioContext().catch(() => {
@@ -666,35 +712,39 @@ export default function App(): JSX.Element {
   const startListening = useCallback(async (): Promise<boolean> => {
     if (listeningRef.current) return true
     if (starting) return false
+    warmingAllowed.current = false
     const token = ++startToken.current
     setStarting(true)
     setStatus('Connecting microphone...')
     try {
-      const ctx = await ensureAudioContext()
-      if (token !== startToken.current) return false
-      if (!navigator.mediaDevices?.getUserMedia || !ctx.audioWorklet) {
+      if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Microphone needs HTTPS or localhost and a compatible browser.')
       }
-      if (!workletReadyRef.current) {
-        const module = onDevice
-          ? URL.createObjectURL(new Blob([micProcessor], { type: 'text/javascript' }))
-          : '/audio-worklet-processor.js'
-        try {
-          await ctx.audioWorklet.addModule(module)
-        } finally {
-          if (onDevice) URL.revokeObjectURL(module)
-        }
-        workletReadyRef.current = true
-      }
-      if (token !== startToken.current) return false
-      const stream = await navigator.mediaDevices.getUserMedia({
+      // Request input during the gesture, independently of audio playback.
+      const capture = navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      }).then(stream => {
+        if (token !== startToken.current) {
+          stream.getTracks().forEach(track => track.stop())
+        } else {
+          mediaStreamRef.current = stream
+        }
+        return stream
       })
-      if (token !== startToken.current) {
-        stream.getTracks().forEach(track => track.stop())
-        return false
+      // An immediate click can beat preflight. Let capture bring up the
+      // audio service asynchronously before calling the blocking constructor.
+      if (onDevice && !audioContextRef.current) {
+        await capture
+        if (token !== startToken.current) return false
       }
-      mediaStreamRef.current = stream
+      const prepareAudio = async () => {
+        const ctx = getAudioContext()
+        if (!ctx.audioWorklet) throw new Error('This browser does not support AudioWorklet.')
+        await Promise.all([ensureAudioContext(), loadWorklet(ctx)])
+        return ctx
+      }
+      const [stream, ctx] = await Promise.all([capture, prepareAudio()])
+      if (token !== startToken.current) return false
       sampleRateRef.current = ctx.sampleRate
       await connectSession()
       if (token !== startToken.current) return false
@@ -757,7 +807,7 @@ export default function App(): JSX.Element {
     } finally {
       if (token === startToken.current) setStarting(false)
     }
-  }, [starting, ensureAudioContext, connectSession, stopCaptureGraph, stopRecording, handlePitchEvent])
+  }, [starting, getAudioContext, ensureAudioContext, loadWorklet, connectSession, stopCaptureGraph, stopRecording, handlePitchEvent])
 
   const pauseListening = useCallback((reason = 'Paused') => {
     stopCaptureGraph()
@@ -873,6 +923,7 @@ export default function App(): JSX.Element {
   }, [markUserActivity, stopNote])
 
   useEffect(() => {
+    if (onDevice) return
     const unlock = () => {
       primeAudioContext()
     }
@@ -1094,6 +1145,8 @@ export default function App(): JSX.Element {
       stopAllNotes()
       wsRef.current?.close()
       void audioContextRef.current?.close()
+      audioContextRef.current = null
+      workletLoad.current = null
     }
   }, [stopAllNotes, stopListening, stopMetronome, stopSavedPlayback])
 
@@ -1163,7 +1216,7 @@ export default function App(): JSX.Element {
         </div>
 
         <button type="button" className="btn start" disabled={listening || starting} onClick={() => void startListening()}>
-          Start
+          {starting ? 'Starting…' : 'Start'}
         </button>
         <button
           type="button"
